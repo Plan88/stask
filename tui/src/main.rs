@@ -55,7 +55,15 @@ fn main() -> Result<(), Box<dyn Error>> {
             std::process::exit(1);
         }
     };
-    let db = Db::open(&db_path)?;
+    // A database this stask cannot open (e.g. one migrated by a newer stask)
+    // is reported the same way, so the reason is readable.
+    let db = match Db::open(&db_path) {
+        Ok(db) => db,
+        Err(err) => {
+            eprint_error_chain(&err);
+            std::process::exit(1);
+        }
+    };
     let mut terminal = ratatui::init();
     let result = run(&mut terminal, &db, config);
     ratatui::restore();
