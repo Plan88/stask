@@ -121,6 +121,7 @@ fn task_matches_filter(task: &Task, statuses: &[Status], filter: Filter, today: 
         Filter::All => true,
         Filter::Open => kind == engine::StatusKind::Open,
         Filter::Status(status_id) => task.status_id == Some(status_id),
+        Filter::NoStatus => task.status_id.is_none(),
         // Stored dates are canonical YYYY-MM-DD (enforced on write), so
         // plain string comparison is a correct date comparison.
         Filter::Overdue => {

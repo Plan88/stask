@@ -1015,6 +1015,7 @@ impl Db {
                 sql.push_str(" AND t.due IS NOT NULL AND t.due < ? AND s.kind = 'open'");
                 params.push(today.to_string().into());
             }
+            Filter::NoStatus => sql.push_str(" AND t.status_id IS NULL"),
         }
         // Stored dates and timestamps are canonical fixed-width strings, so
         // plain string ordering is correct for all of them. The id tiebreak
