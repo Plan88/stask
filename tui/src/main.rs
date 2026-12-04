@@ -110,7 +110,7 @@ fn parse_path_flag(name: &str) -> Option<PathBuf> {
 /// What submitting the input line should do. Decided when the input opens,
 /// so every key that opens it shares one submit path.
 enum InputAction {
-    Create(tree::CreateTarget),
+    Create(engine::Placement),
     Rename(i64),
     SetDue(i64),
 }
@@ -460,12 +460,12 @@ impl App {
 
     /// Where a new sibling of the selection goes; shared by n and p so
     /// creating and pasting place tasks identically.
-    fn sibling_target(&self) -> tree::CreateTarget {
+    fn sibling_target(&self) -> engine::Placement {
         tree::sibling_target(&self.tasks, &self.rows, self.selected, self.zoom_root)
     }
 
     /// Where a new child of the selection goes; shared by N and P.
-    fn child_target(&self) -> tree::CreateTarget {
+    fn child_target(&self) -> engine::Placement {
         tree::child_target(&self.tasks, &self.rows, self.selected, self.zoom_root)
     }
 
@@ -486,35 +486,23 @@ impl App {
     }
 
     /// Pastes a fresh copy of the register at `target` and selects it.
-    fn paste(&mut self, db: &Db, target: tree::CreateTarget) -> Result<(), engine::Error> {
+    fn paste(&mut self, db: &Db, target: engine::Placement) -> Result<(), engine::Error> {
         let Some(snapshot) = &self.register else {
             self.status_line = Some("nothing yanked".to_string());
             return Ok(());
         };
-        let root_id = db.paste_subtree(
-            snapshot,
-            target.parent_id,
-            target.after,
-            self.default_status_id,
-        )?;
+        let root_id = db.paste_subtree(snapshot, target, self.default_status_id)?;
         self.status_line = Some(format!("pasted {}", snapshot.summary()));
-        self.show_new_task(db, target.parent_id, root_id)
+        self.show_new_task(db, root_id)
     }
 
-    /// Reloads after a task was added under `parent_id` and puts the cursor
-    /// on it. The parent is expanded because a new child may sit under a
-    /// still-collapsed parent (for siblings it is already expanded).
-    fn show_new_task(
-        &mut self,
-        db: &Db,
-        parent_id: Option<i64>,
-        task_id: i64,
-    ) -> Result<(), engine::Error> {
-        if let Some(parent_id) = parent_id {
-            self.expanded.insert(parent_id);
-        }
-        self.reload(db)?;
-        self.select_task(task_id);
+    /// Reloads after a task was added and puts the cursor on it. The task
+    /// may sit under a collapsed parent — or, placed after a sibling another
+    /// process moved, somewhere else entirely — so it is revealed from where
+    /// the reloaded data says it is.
+    fn show_new_task(&mut self, db: &Db, task_id: i64) -> Result<(), engine::Error> {
+        self.tasks = db.list_all()?;
+        self.reveal_task(task_id);
         Ok(())
     }
 
@@ -539,7 +527,12 @@ impl App {
         let Some(new_parent) = tree::indent_new_parent(&self.tasks, task_id) else {
             return Ok(());
         };
-        db.reparent(task_id, Some(new_parent), None)?;
+        db.reparent(
+            task_id,
+            engine::Placement::Tail {
+                parent: Some(new_parent),
+            },
+        )?;
         // Without expanding the new parent the task would vanish from view.
         self.expanded.insert(new_parent);
         self.reload(db)?;
@@ -556,7 +549,7 @@ impl App {
         let Some(target) = tree::outdent_target(&self.tasks, task_id, self.zoom_root) else {
             return Ok(());
         };
-        db.reparent(task_id, target.new_parent, target.after)?;
+        db.reparent(task_id, target)?;
         self.reload(db)?;
         self.select_task(task_id);
         Ok(())
@@ -1137,13 +1130,8 @@ impl App {
             // only produce noise to clean up.
             InputAction::Create(_) | InputAction::Rename(_) if trimmed.is_empty() => {}
             InputAction::Create(target) => {
-                let task = db.create_task(
-                    target.parent_id,
-                    trimmed,
-                    target.after,
-                    self.default_status_id,
-                )?;
-                self.show_new_task(db, target.parent_id, task.id)?;
+                let task = db.create_task(target, trimmed, self.default_status_id)?;
+                self.show_new_task(db, task.id)?;
             }
             InputAction::Rename(id) => {
                 db.rename_task(id, trimmed)?;
@@ -1730,6 +1718,10 @@ fn input_line<'a>(prompt: &'a str, editor: &'a input::Editor) -> Line<'a> {
 mod tests {
     use super::*;
 
+    fn tail(parent: Option<i64>) -> engine::Placement {
+        engine::Placement::Tail { parent }
+    }
+
     fn task(id: i64, parent_id: Option<i64>, display_order: i64) -> Task {
         Task {
             id,
@@ -1825,7 +1817,7 @@ mod tests {
     fn query_half_page_moves_selection_by_half_the_popup_height() {
         let db = Db::open_in_memory("test").unwrap();
         for i in 0..10 {
-            db.create_task(None, &format!("t{i}"), None, default_status(&db))
+            db.create_task(tail(None), &format!("t{i}"), default_status(&db))
                 .unwrap();
         }
         let mut app = app_for(&db, db.list_all().unwrap());
@@ -2209,10 +2201,10 @@ mod tests {
     #[test]
     fn submitting_rename_updates_task_and_keeps_selection() {
         let db = Db::open_in_memory("test").unwrap();
-        db.create_task(None, "other", None, default_status(&db))
+        db.create_task(tail(None), "other", default_status(&db))
             .unwrap();
         let target = db
-            .create_task(None, "設計", None, default_status(&db))
+            .create_task(tail(None), "設計", default_status(&db))
             .unwrap();
         let mut app = app_for(&db, db.list_all().unwrap());
         app.select_task(target.id);
@@ -2242,7 +2234,7 @@ mod tests {
     fn submitting_blank_rename_is_a_cancel() {
         let db = Db::open_in_memory("test").unwrap();
         let target = db
-            .create_task(None, "keep", None, default_status(&db))
+            .create_task(tail(None), "keep", default_status(&db))
             .unwrap();
         let mut app = app_for(&db, db.list_all().unwrap());
 
@@ -2265,10 +2257,7 @@ mod tests {
     // Then: they differ so the user can tell what confirming will do
     #[test]
     fn prompt_distinguishes_create_from_rename() {
-        let create = InputAction::Create(tree::CreateTarget {
-            parent_id: None,
-            after: None,
-        });
+        let create = InputAction::Create(engine::Placement::Tail { parent: None });
 
         assert_eq!(create.prompt(), "New task: ");
         assert_eq!(InputAction::Rename(1).prompt(), "Rename: ");
@@ -2312,10 +2301,10 @@ mod tests {
     #[test]
     fn status_key_applies_status_and_keeps_selection() {
         let db = Db::open_in_memory("test").unwrap();
-        db.create_task(None, "other", None, default_status(&db))
+        db.create_task(tail(None), "other", default_status(&db))
             .unwrap();
         let target = db
-            .create_task(None, "t", None, default_status(&db))
+            .create_task(tail(None), "t", default_status(&db))
             .unwrap();
         let mut app = app_for(&db, db.list_all().unwrap());
         app.select_task(target.id);
@@ -2343,7 +2332,7 @@ mod tests {
     fn esc_cancels_status_menu_without_change() {
         let db = Db::open_in_memory("test").unwrap();
         let target = db
-            .create_task(None, "t", None, default_status(&db))
+            .create_task(tail(None), "t", default_status(&db))
             .unwrap();
         let mut app = app_for(&db, db.list_all().unwrap());
         app.run_command(id::SET_STATUS);
@@ -2363,7 +2352,7 @@ mod tests {
     #[test]
     fn unbound_key_in_status_menu_is_ignored() {
         let db = Db::open_in_memory("test").unwrap();
-        db.create_task(None, "t", None, default_status(&db))
+        db.create_task(tail(None), "t", default_status(&db))
             .unwrap();
         let mut app = app_for(&db, db.list_all().unwrap());
         app.run_command(id::SET_STATUS);
@@ -2382,10 +2371,10 @@ mod tests {
     #[test]
     fn shift_j_advances_status_to_next_in_display_order() {
         let db = Db::open_in_memory("test").unwrap();
-        db.create_task(None, "other", None, default_status(&db))
+        db.create_task(tail(None), "other", default_status(&db))
             .unwrap();
         let target = db
-            .create_task(None, "t", None, default_status(&db))
+            .create_task(tail(None), "t", default_status(&db))
             .unwrap();
         let mut app = app_for(&db, db.list_all().unwrap());
         app.select_task(target.id);
@@ -2421,7 +2410,7 @@ mod tests {
     fn shift_j_from_last_status_wraps_to_first() {
         let db = Db::open_in_memory("test").unwrap();
         let target = db
-            .create_task(None, "t", None, default_status(&db))
+            .create_task(tail(None), "t", default_status(&db))
             .unwrap();
         let statuses = db.list_statuses().unwrap();
         db.set_status(target.id, statuses.last().unwrap().id)
@@ -2443,7 +2432,7 @@ mod tests {
     fn shift_k_moves_status_to_previous_in_display_order() {
         let db = Db::open_in_memory("test").unwrap();
         let target = db
-            .create_task(None, "t", None, default_status(&db))
+            .create_task(tail(None), "t", default_status(&db))
             .unwrap();
         let statuses = db.list_statuses().unwrap();
         db.set_status(target.id, statuses[1].id).unwrap();
@@ -2499,7 +2488,7 @@ mod tests {
     fn t_opens_due_input_prefilled_with_current_due() {
         let db = Db::open_in_memory("test").unwrap();
         let target = db
-            .create_task(None, "t", None, default_status(&db))
+            .create_task(tail(None), "t", default_status(&db))
             .unwrap();
         db.set_due(target.id, Some("2026-09-15")).unwrap();
         let mut app = app_for(&db, db.list_all().unwrap());
@@ -2521,7 +2510,7 @@ mod tests {
     #[test]
     fn t_opens_empty_due_input_when_no_due_is_set() {
         let db = Db::open_in_memory("test").unwrap();
-        db.create_task(None, "t", None, default_status(&db))
+        db.create_task(tail(None), "t", default_status(&db))
             .unwrap();
         let mut app = app_for(&db, db.list_all().unwrap());
 
@@ -2541,10 +2530,10 @@ mod tests {
     #[test]
     fn submitting_valid_due_persists_and_returns_to_tree() {
         let db = Db::open_in_memory("test").unwrap();
-        db.create_task(None, "other", None, default_status(&db))
+        db.create_task(tail(None), "other", default_status(&db))
             .unwrap();
         let target = db
-            .create_task(None, "t", None, default_status(&db))
+            .create_task(tail(None), "t", default_status(&db))
             .unwrap();
         let mut app = app_for(&db, db.list_all().unwrap());
         app.select_task(target.id);
@@ -2568,7 +2557,7 @@ mod tests {
     fn submitting_empty_due_clears_the_date() {
         let db = Db::open_in_memory("test").unwrap();
         let target = db
-            .create_task(None, "t", None, default_status(&db))
+            .create_task(tail(None), "t", default_status(&db))
             .unwrap();
         db.set_due(target.id, Some("2026-09-15")).unwrap();
         let mut app = app_for(&db, db.list_all().unwrap());
@@ -2592,7 +2581,7 @@ mod tests {
     #[test]
     fn submitting_invalid_due_keeps_input_open_with_text() {
         let db = Db::open_in_memory("test").unwrap();
-        db.create_task(None, "t", None, default_status(&db))
+        db.create_task(tail(None), "t", default_status(&db))
             .unwrap();
         let mut app = app_for(&db, db.list_all().unwrap());
 
@@ -2659,7 +2648,7 @@ mod tests {
     #[test]
     fn tree_keys_do_not_leak_into_manage_modal() {
         let db = Db::open_in_memory("test").unwrap();
-        db.create_task(None, "t", None, default_status(&db))
+        db.create_task(tail(None), "t", default_status(&db))
             .unwrap();
         let mut app = app_for(&db, db.list_all().unwrap());
         open_manage(&mut app, &db);
@@ -2888,7 +2877,7 @@ mod tests {
     fn manage_delete_in_use_shows_count_message() {
         let db = Db::open_in_memory("test").unwrap();
         let statuses = db.list_statuses().unwrap();
-        db.create_task(None, "t", None, statuses[1].id).unwrap();
+        db.create_task(tail(None), "t", statuses[1].id).unwrap();
         let mut app = app_for(&db, db.list_all().unwrap());
         open_manage(&mut app, &db);
         press(&mut app, &db, "j");
@@ -3020,9 +3009,9 @@ mod tests {
     /// Creates root tasks titled a, b, c and returns their ids.
     fn three_roots(db: &Db) -> (i64, i64, i64) {
         let status = default_status(db);
-        let a = db.create_task(None, "a", None, status).unwrap().id;
-        let b = db.create_task(None, "b", None, status).unwrap().id;
-        let c = db.create_task(None, "c", None, status).unwrap().id;
+        let a = db.create_task(tail(None), "a", status).unwrap().id;
+        let b = db.create_task(tail(None), "b", status).unwrap().id;
+        let c = db.create_task(tail(None), "c", status).unwrap().id;
         (a, b, c)
     }
 
@@ -3121,9 +3110,9 @@ mod tests {
     fn alt_h_outdents_to_after_old_parent() {
         let db = Db::open_in_memory("test").unwrap();
         let status = default_status(&db);
-        let a = db.create_task(None, "a", None, status).unwrap().id;
-        db.create_task(None, "b", None, status).unwrap();
-        let x = db.create_task(Some(a), "x", None, status).unwrap().id;
+        let a = db.create_task(tail(None), "a", status).unwrap().id;
+        db.create_task(tail(None), "b", status).unwrap();
+        let x = db.create_task(tail(Some(a)), "x", status).unwrap().id;
         let mut app = app_for(&db, db.list_all().unwrap());
         app.expanded.insert(a);
         app.rebuild_rows();
@@ -3159,8 +3148,8 @@ mod tests {
     fn alt_h_inside_zoom_does_not_escape_zoom_root() {
         let db = Db::open_in_memory("test").unwrap();
         let status = default_status(&db);
-        let a = db.create_task(None, "a", None, status).unwrap().id;
-        let x = db.create_task(Some(a), "x", None, status).unwrap().id;
+        let a = db.create_task(tail(None), "a", status).unwrap().id;
+        let x = db.create_task(tail(Some(a)), "x", status).unwrap().id;
         let mut app = app_for(&db, db.list_all().unwrap());
         app.zoom_root = Some(a);
         app.rebuild_rows();
@@ -3188,9 +3177,9 @@ mod tests {
     fn shift_d_asks_for_confirmation_with_subtree_count() {
         let db = Db::open_in_memory("test").unwrap();
         let status = default_status(&db);
-        let a = db.create_task(None, "a", None, status).unwrap().id;
-        db.create_task(Some(a), "x", None, status).unwrap();
-        db.create_task(Some(a), "y", None, status).unwrap();
+        let a = db.create_task(tail(None), "a", status).unwrap().id;
+        db.create_task(tail(Some(a)), "x", status).unwrap();
+        db.create_task(tail(Some(a)), "y", status).unwrap();
         let mut app = app_for(&db, db.list_all().unwrap());
 
         press(&mut app, &db, "D");
@@ -3238,7 +3227,7 @@ mod tests {
     fn y_confirms_subtree_delete_and_selects_next_sibling() {
         let db = Db::open_in_memory("test").unwrap();
         let (_, b, c) = three_roots(&db);
-        db.create_task(Some(b), "x", None, default_status(&db))
+        db.create_task(tail(Some(b)), "x", default_status(&db))
             .unwrap();
         let mut app = app_for(&db, db.list_all().unwrap());
         app.select_task(b);
@@ -3262,8 +3251,8 @@ mod tests {
     fn delete_only_child_selects_parent() {
         let db = Db::open_in_memory("test").unwrap();
         let status = default_status(&db);
-        let a = db.create_task(None, "a", None, status).unwrap().id;
-        let x = db.create_task(Some(a), "x", None, status).unwrap().id;
+        let a = db.create_task(tail(None), "a", status).unwrap().id;
+        let x = db.create_task(tail(Some(a)), "x", status).unwrap().id;
         let mut app = app_for(&db, db.list_all().unwrap());
         app.expanded.insert(a);
         app.rebuild_rows();
@@ -3283,7 +3272,7 @@ mod tests {
     fn any_other_key_cancels_subtree_delete() {
         let db = Db::open_in_memory("test").unwrap();
         let (_, b, _) = three_roots(&db);
-        db.create_task(Some(b), "x", None, default_status(&db))
+        db.create_task(tail(Some(b)), "x", default_status(&db))
             .unwrap();
         let mut app = app_for(&db, db.list_all().unwrap());
         app.select_task(b);
@@ -3316,7 +3305,7 @@ mod tests {
     #[test]
     fn delete_last_task_leaves_empty_view() {
         let db = Db::open_in_memory("test").unwrap();
-        db.create_task(None, "only", None, default_status(&db))
+        db.create_task(tail(None), "only", default_status(&db))
             .unwrap();
         let mut app = app_for(&db, db.list_all().unwrap());
 
@@ -3334,9 +3323,9 @@ mod tests {
     fn delete_inside_zoom_keeps_zoom_root() {
         let db = Db::open_in_memory("test").unwrap();
         let status = default_status(&db);
-        let a = db.create_task(None, "a", None, status).unwrap().id;
-        let x = db.create_task(Some(a), "x", None, status).unwrap().id;
-        let y = db.create_task(Some(a), "y", None, status).unwrap().id;
+        let a = db.create_task(tail(None), "a", status).unwrap().id;
+        let x = db.create_task(tail(Some(a)), "x", status).unwrap().id;
+        let y = db.create_task(tail(Some(a)), "y", status).unwrap().id;
         let mut app = app_for(&db, db.list_all().unwrap());
         app.zoom_root = Some(a);
         app.rebuild_rows();
@@ -3376,9 +3365,9 @@ mod tests {
     fn u_undoes_delete_expands_ancestors_and_selects_restored_task() {
         let db = Db::open_in_memory("test").unwrap();
         let status = default_status(&db);
-        let a = db.create_task(None, "a", None, status).unwrap().id;
-        let x = db.create_task(Some(a), "x", None, status).unwrap().id;
-        db.create_task(Some(x), "leaf", None, status).unwrap();
+        let a = db.create_task(tail(None), "a", status).unwrap().id;
+        let x = db.create_task(tail(Some(a)), "x", status).unwrap().id;
+        db.create_task(tail(Some(x)), "leaf", status).unwrap();
         db.delete_subtree(a).unwrap();
         let mut app = app_for(&db, db.list_all().unwrap());
 
@@ -3433,6 +3422,46 @@ mod tests {
         assert_eq!(app.status_line.as_deref(), Some("undid: create \"t\""));
     }
 
+    // Tests creating a sibling while another process moves the selected
+    // task: the new task follows the sibling instead of landing at its old
+    // position.
+    // Given: roots p (expanded) and q, task x under p selected, and sibling
+    //        creation started in the TUI
+    // When: a second handle moves x under q, then the title is submitted
+    // Then: the new task sits under q right after x, and the cursor is on it
+    #[test]
+    fn sibling_created_after_a_task_moved_meanwhile_follows_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("stask.db");
+        let db = Db::open(&path, "tui").unwrap();
+        let mcp = Db::open(&path, "mcp:test").unwrap();
+        let status = db.default_status_id().unwrap();
+        let p = db.create_task(tail(None), "p", status).unwrap();
+        let q = db.create_task(tail(None), "q", status).unwrap();
+        let x = db.create_task(tail(Some(p.id)), "x", status).unwrap();
+        let mut app = app_for(&db, db.list_all().unwrap());
+        app.expanded.insert(p.id);
+        app.rebuild_rows();
+        app.select_task(x.id);
+        app.run_command(id::CREATE_TASK);
+
+        mcp.reparent(x.id, tail(Some(q.id))).unwrap();
+        press(&mut app, &db, "new");
+        app.handle_key(&db, key::Key::Enter).unwrap();
+
+        assert_eq!(child_titles(&db, q.id), ["x", "new"]);
+        let selected = app.selected_task_id().unwrap();
+        assert_eq!(
+            db.list_all()
+                .unwrap()
+                .into_iter()
+                .find(|t| t.id == selected)
+                .unwrap()
+                .title,
+            "new"
+        );
+    }
+
     // Tests that undoing another process's step names who made it.
     // Given: a file database where a second handle (actor "mcp:test")
     //        created task "X", and the TUI app loaded on its own handle
@@ -3446,7 +3475,7 @@ mod tests {
         let db = Db::open(&path, "tui").unwrap();
         let mcp = Db::open(&path, "mcp:test").unwrap();
         let status = mcp.default_status_id().unwrap();
-        mcp.create_task(None, "X", None, status).unwrap();
+        mcp.create_task(tail(None), "X", status).unwrap();
         let mut app = app_for(&db, db.list_all().unwrap());
 
         press(&mut app, &db, "u");
@@ -3468,9 +3497,9 @@ mod tests {
     fn u_unzooms_when_restored_task_is_outside_zoom() {
         let db = Db::open_in_memory("test").unwrap();
         let status = default_status(&db);
-        let a = db.create_task(None, "a", None, status).unwrap().id;
-        let b = db.create_task(None, "b", None, status).unwrap().id;
-        db.create_task(Some(b), "inside", None, status).unwrap();
+        let a = db.create_task(tail(None), "a", status).unwrap().id;
+        let b = db.create_task(tail(None), "b", status).unwrap().id;
+        db.create_task(tail(Some(b)), "inside", status).unwrap();
         db.delete_subtree(a).unwrap();
         let mut app = app_for(&db, db.list_all().unwrap());
         app.zoom_root = Some(b);
@@ -3491,8 +3520,8 @@ mod tests {
     fn u_keeps_zoom_when_restored_task_is_inside_zoom() {
         let db = Db::open_in_memory("test").unwrap();
         let status = default_status(&db);
-        let b = db.create_task(None, "b", None, status).unwrap().id;
-        let x = db.create_task(Some(b), "x", None, status).unwrap().id;
+        let b = db.create_task(tail(None), "b", status).unwrap().id;
+        let x = db.create_task(tail(Some(b)), "x", status).unwrap().id;
         db.delete_subtree(x).unwrap();
         let mut app = app_for(&db, db.list_all().unwrap());
         app.zoom_root = Some(b);
@@ -3513,7 +3542,7 @@ mod tests {
     fn shift_u_redoes_the_undone_delete() {
         let db = Db::open_in_memory("test").unwrap();
         let a = db
-            .create_task(None, "a", None, default_status(&db))
+            .create_task(tail(None), "a", default_status(&db))
             .unwrap()
             .id;
         db.delete_subtree(a).unwrap();
@@ -3687,10 +3716,10 @@ mod tests {
     #[test]
     fn e_requests_note_edit_for_selected_task() {
         let db = Db::open_in_memory("test").unwrap();
-        db.create_task(None, "other", None, default_status(&db))
+        db.create_task(tail(None), "other", default_status(&db))
             .unwrap();
         let target = db
-            .create_task(None, "t", None, default_status(&db))
+            .create_task(tail(None), "t", default_status(&db))
             .unwrap();
         let mut app = app_for(&db, db.list_all().unwrap());
         app.select_task(target.id);
@@ -3720,8 +3749,8 @@ mod tests {
     fn three_roots_with_b_subtree(db: &Db) -> (i64, i64, i64) {
         let (a, b, c) = three_roots(db);
         let status = default_status(db);
-        db.create_task(Some(b), "x", None, status).unwrap();
-        db.create_task(Some(b), "y", None, status).unwrap();
+        db.create_task(tail(Some(b)), "x", status).unwrap();
+        db.create_task(tail(Some(b)), "y", status).unwrap();
         (a, b, c)
     }
 
@@ -3964,7 +3993,7 @@ mod tests {
     #[test]
     fn p_into_empty_tree_creates_root_copy_and_selects_it() {
         let db = Db::open_in_memory("test").unwrap();
-        db.create_task(None, "a", None, default_status(&db))
+        db.create_task(tail(None), "a", default_status(&db))
             .unwrap();
         let mut app = app_for(&db, db.list_all().unwrap());
         press(&mut app, &db, "y");
@@ -4013,7 +4042,7 @@ mod tests {
     fn f_then_o_hides_finished_tasks_in_tree() {
         let db = Db::open_in_memory("test").unwrap();
         let done = db
-            .create_task(None, "done work", None, done_status(&db))
+            .create_task(tail(None), "done work", done_status(&db))
             .unwrap();
         let mut app = app_for(&db, db.list_all().unwrap());
         assert_eq!(
@@ -4041,11 +4070,11 @@ mod tests {
     #[test]
     fn f_then_status_key_filters_tree_to_that_status() {
         let db = Db::open_in_memory("test").unwrap();
-        db.create_task(None, "other", None, default_status(&db))
+        db.create_task(tail(None), "other", default_status(&db))
             .unwrap();
         let statuses = db.list_statuses().unwrap();
         let doing = statuses.iter().find(|s| s.key == 'd').unwrap().id;
-        let target = db.create_task(None, "doing work", None, doing).unwrap();
+        let target = db.create_task(tail(None), "doing work", doing).unwrap();
         let mut app = app_for(&db, db.list_all().unwrap());
 
         press(&mut app, &db, "fd");
@@ -4097,9 +4126,9 @@ mod tests {
     #[test]
     fn slash_opens_query_with_all_tasks_under_filter() {
         let db = Db::open_in_memory("test").unwrap();
-        db.create_task(None, "open work", None, default_status(&db))
+        db.create_task(tail(None), "open work", default_status(&db))
             .unwrap();
-        db.create_task(None, "done work", None, done_status(&db))
+        db.create_task(tail(None), "done work", done_status(&db))
             .unwrap();
         let mut app = app_for(&db, db.list_all().unwrap());
 
@@ -4118,8 +4147,8 @@ mod tests {
     fn typing_in_query_edit_reruns_search_incrementally() {
         let db = Db::open_in_memory("test").unwrap();
         let status = default_status(&db);
-        db.create_task(None, "design", None, status).unwrap();
-        db.create_task(None, "deploy", None, status).unwrap();
+        db.create_task(tail(None), "design", status).unwrap();
+        db.create_task(tail(None), "deploy", status).unwrap();
         let mut app = app_for(&db, db.list_all().unwrap());
 
         press(&mut app, &db, "/de");
@@ -4137,9 +4166,9 @@ mod tests {
     fn query_finds_japanese_word_in_note() {
         let db = Db::open_in_memory("test").unwrap();
         let status = default_status(&db);
-        let hit = db.create_task(None, "auth", None, status).unwrap();
+        let hit = db.create_task(tail(None), "auth", status).unwrap();
         db.set_note(hit.id, "JWT の設計を検討").unwrap();
-        db.create_task(None, "other", None, status).unwrap();
+        db.create_task(tail(None), "other", status).unwrap();
         let mut app = app_for(&db, db.list_all().unwrap());
 
         press(&mut app, &db, "/設計");
@@ -4172,7 +4201,7 @@ mod tests {
         let db = Db::open_in_memory("test").unwrap();
         let status = default_status(&db);
         for title in ["a", "b", "c"] {
-            db.create_task(None, title, None, status).unwrap();
+            db.create_task(tail(None), title, status).unwrap();
         }
         let mut app = app_for(&db, db.list_all().unwrap());
         press(&mut app, &db, "/");
@@ -4201,7 +4230,7 @@ mod tests {
     #[test]
     fn slash_in_browse_reopens_edit_with_text_preserved() {
         let db = Db::open_in_memory("test").unwrap();
-        db.create_task(None, "design", None, default_status(&db))
+        db.create_task(tail(None), "design", default_status(&db))
             .unwrap();
         let mut app = app_for(&db, db.list_all().unwrap());
         press(&mut app, &db, "/de");
@@ -4225,11 +4254,11 @@ mod tests {
     fn comma_then_d_sorts_results_by_due() {
         let db = Db::open_in_memory("test").unwrap();
         let status = default_status(&db);
-        let b = db.create_task(None, "b", None, status).unwrap();
+        let b = db.create_task(tail(None), "b", status).unwrap();
         db.set_due(b.id, Some("2026-02-01")).unwrap();
-        let a = db.create_task(None, "a", None, status).unwrap();
+        let a = db.create_task(tail(None), "a", status).unwrap();
         db.set_due(a.id, Some("2026-01-01")).unwrap();
-        db.create_task(None, "c", None, status).unwrap();
+        db.create_task(tail(None), "c", status).unwrap();
         let mut app = app_for(&db, db.list_all().unwrap());
         press(&mut app, &db, "/");
         app.handle_key(&db, key::Key::Enter).unwrap();
@@ -4274,9 +4303,9 @@ mod tests {
     #[test]
     fn f_in_browse_refilters_results_and_tree() {
         let db = Db::open_in_memory("test").unwrap();
-        db.create_task(None, "open work", None, default_status(&db))
+        db.create_task(tail(None), "open work", default_status(&db))
             .unwrap();
-        db.create_task(None, "done work", None, done_status(&db))
+        db.create_task(tail(None), "done work", done_status(&db))
             .unwrap();
         let mut app = app_for(&db, db.list_all().unwrap());
         press(&mut app, &db, "/");
@@ -4351,7 +4380,7 @@ mod tests {
     #[test]
     fn edit_keys_are_inert_while_browsing() {
         let db = Db::open_in_memory("test").unwrap();
-        db.create_task(None, "keep", None, default_status(&db))
+        db.create_task(tail(None), "keep", default_status(&db))
             .unwrap();
         let mut app = app_for(&db, db.list_all().unwrap());
         press(&mut app, &db, "/");
@@ -4376,10 +4405,10 @@ mod tests {
     fn enter_jumps_to_result_expanding_ancestors_and_unzooming() {
         let db = Db::open_in_memory("test").unwrap();
         let status = default_status(&db);
-        let a = db.create_task(None, "a", None, status).unwrap().id;
-        let x = db.create_task(Some(a), "x", None, status).unwrap().id;
-        let leaf = db.create_task(Some(x), "leaf", None, status).unwrap().id;
-        let b = db.create_task(None, "b", None, status).unwrap().id;
+        let a = db.create_task(tail(None), "a", status).unwrap().id;
+        let x = db.create_task(tail(Some(a)), "x", status).unwrap().id;
+        let leaf = db.create_task(tail(Some(x)), "leaf", status).unwrap().id;
+        let b = db.create_task(tail(None), "b", status).unwrap().id;
         let mut app = app_for(&db, db.list_all().unwrap());
         app.zoom_root = Some(b);
         app.rebuild_rows();
@@ -4404,8 +4433,8 @@ mod tests {
     fn enter_jump_inside_zoom_keeps_zoom_root() {
         let db = Db::open_in_memory("test").unwrap();
         let status = default_status(&db);
-        let a = db.create_task(None, "a", None, status).unwrap().id;
-        let x = db.create_task(Some(a), "x", None, status).unwrap().id;
+        let a = db.create_task(tail(None), "a", status).unwrap().id;
+        let x = db.create_task(tail(Some(a)), "x", status).unwrap().id;
         let mut app = app_for(&db, db.list_all().unwrap());
         app.zoom_root = Some(a);
         app.rebuild_rows();
@@ -4427,7 +4456,7 @@ mod tests {
     #[test]
     fn browse_with_no_matches_ignores_movement_and_jump() {
         let db = Db::open_in_memory("test").unwrap();
-        db.create_task(None, "design", None, default_status(&db))
+        db.create_task(tail(None), "design", default_status(&db))
             .unwrap();
         let mut app = app_for(&db, db.list_all().unwrap());
         press(&mut app, &db, "/zzz");
@@ -4450,7 +4479,7 @@ mod tests {
     #[test]
     fn y_in_browse_with_no_matches_yanks_nothing() {
         let db = Db::open_in_memory("test").unwrap();
-        db.create_task(None, "design", None, default_status(&db))
+        db.create_task(tail(None), "design", default_status(&db))
             .unwrap();
         let mut app = app_for(&db, db.list_all().unwrap());
         press(&mut app, &db, "/zzz");
@@ -4655,7 +4684,7 @@ mod tests {
         for _ in 0..5 {
             // "  a" puts the third character across columns 5 and 6, and the
             // popup border sits at column 6 on a 60 column screen.
-            db.create_task(None, "a\u{3042}\u{3044}\u{3046}", None, default_status(&db))
+            db.create_task(tail(None), "a\u{3042}\u{3044}\u{3046}", default_status(&db))
                 .unwrap();
         }
         let mut app = app_for(&db, db.list_all().unwrap());
@@ -4697,7 +4726,7 @@ mod tests {
     fn query_results_scroll_inside_the_popup() {
         let db = Db::open_in_memory("test").unwrap();
         for i in 0..20 {
-            db.create_task(None, &format!("task {i}"), None, default_status(&db))
+            db.create_task(tail(None), &format!("task {i}"), default_status(&db))
                 .unwrap();
         }
         let mut app = app_for(&db, db.list_all().unwrap());

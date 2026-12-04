@@ -6,7 +6,7 @@ mod task;
 pub use db::{Db, Snapshot, UndoOutcome};
 pub use query::{Filter, Query, Sort};
 pub use status::{Status, StatusKind, StatusMove};
-pub use task::{Task, TaskMove, TaskSnapshot};
+pub use task::{Placement, Task, TaskMove, TaskSnapshot};
 
 /// A failure reported by SQLite. Opaque so that the rusqlite version stays
 /// out of the public API: updating rusqlite must not force a major release.
@@ -43,6 +43,10 @@ pub enum Error {
         "cannot move task {task} under {new_parent}: it is the task itself or one of its descendants"
     )]
     CycleDetected { task: i64, new_parent: i64 },
+    /// A task cannot be placed relative to itself (`reparent(id,
+    /// Placement::After(id))`).
+    #[error("task {0} cannot be placed after itself")]
+    InvalidPlacement(i64),
     /// Due dates must be real calendar days written exactly as YYYY-MM-DD.
     /// The canonical form is enforced on write so stored dates compare
     /// correctly as plain strings (ordering, overdue checks).

@@ -6,6 +6,17 @@ pub enum TaskMove {
     Down,
 }
 
+/// Where a task goes when it is created, moved or pasted.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Placement {
+    /// At the end of `parent`'s children (`None`: the root level).
+    Tail { parent: Option<i64> },
+    /// Right after this sibling, under the sibling's parent. The parent is
+    /// read from the sibling when the write happens, so the task always
+    /// lands next to it even if another process moved it meanwhile.
+    After(i64),
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Task {
     pub id: i64,
