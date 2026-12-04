@@ -57,7 +57,7 @@ fn main() -> Result<(), Box<dyn Error>> {
     };
     // A database this stask cannot open (e.g. one migrated by a newer stask)
     // is reported the same way, so the reason is readable.
-    let db = match Db::open(&db_path) {
+    let db = match Db::open(&db_path, "tui") {
         Ok(db) => db,
         Err(err) => {
             eprint_error_chain(&err);
@@ -144,6 +144,22 @@ impl History {
         match self {
             Self::Undo => "undid",
             Self::Redo => "redid",
+        }
+    }
+
+    /// The status line after a replay. Someone else's step (an agent, or
+    /// another stask) is labelled with its actor so the change is not
+    /// mistaken for one's own.
+    fn done_message(self, outcome: &engine::UndoOutcome) -> String {
+        if outcome.own {
+            format!("{}: {}", self.verb(), outcome.description)
+        } else {
+            format!(
+                "{} ({}): {}",
+                self.verb(),
+                outcome.actor,
+                outcome.description
+            )
         }
     }
 }
@@ -597,7 +613,7 @@ impl App {
             Some(&first) => self.reveal_task(first),
             None => self.rebuild_rows(),
         }
-        self.status_line = Some(format!("{}: {}", kind.verb(), outcome.description));
+        self.status_line = Some(kind.done_message(&outcome));
         Ok(())
     }
 
@@ -886,7 +902,7 @@ impl App {
         };
         self.reload_statuses(db)?;
         state.clamp_row(self.statuses.len());
-        self.status_line = Some(format!("{}: {}", kind.verb(), outcome.description));
+        self.status_line = Some(kind.done_message(&outcome));
         Ok(())
     }
 
@@ -1744,7 +1760,7 @@ mod tests {
     /// Builds an App over plain task fixtures; statuses come from a fresh
     /// seeded database because they always originate there.
     fn test_app(tasks: Vec<Task>) -> App {
-        app_for(&Db::open_in_memory().unwrap(), tasks)
+        app_for(&Db::open_in_memory("test").unwrap(), tasks)
     }
 
     fn selected_id(app: &App) -> Option<i64> {
@@ -1807,7 +1823,7 @@ mod tests {
     // Then: the result selection moves to 3 and back to 0
     #[test]
     fn query_half_page_moves_selection_by_half_the_popup_height() {
-        let db = Db::open_in_memory().unwrap();
+        let db = Db::open_in_memory("test").unwrap();
         for i in 0..10 {
             db.create_task(None, &format!("t{i}"), None, default_status(&db))
                 .unwrap();
@@ -1837,7 +1853,7 @@ mod tests {
     // Then: the scroll offset moves to 3 and back to 0
     #[test]
     fn help_half_page_scrolls_by_half_the_popup_height() {
-        let db = Db::open_in_memory().unwrap();
+        let db = Db::open_in_memory("test").unwrap();
         let mut app = app_for(&db, vec![]);
         app.popup_height = 6;
 
@@ -1865,7 +1881,7 @@ mod tests {
     //       popup of 16 rows minus its two border rows)
     #[test]
     fn draw_records_list_and_popup_heights() {
-        let db = Db::open_in_memory().unwrap();
+        let db = Db::open_in_memory("test").unwrap();
         let mut app = app_for(&db, vec![]);
 
         rendered_rows(&mut app, 60, 20);
@@ -2088,7 +2104,7 @@ mod tests {
     //       scroll, and the filter text survives into browsing
     #[test]
     fn help_view_opens_filters_and_closes() {
-        let db = Db::open_in_memory().unwrap();
+        let db = Db::open_in_memory("test").unwrap();
         let mut app = app_for(&db, vec![task(1, None, 0)]);
 
         app.handle_key(&db, key::Key::Char('?')).unwrap();
@@ -2128,7 +2144,7 @@ mod tests {
     //       while the footer is hidden)
     #[test]
     fn backslash_toggles_the_footer() {
-        let db = Db::open_in_memory().unwrap();
+        let db = Db::open_in_memory("test").unwrap();
         let mut app = app_for(&db, vec![]);
         assert!(app.show_footer);
 
@@ -2192,7 +2208,7 @@ mod tests {
     //       the reloaded view, and the cursor stays on the same task
     #[test]
     fn submitting_rename_updates_task_and_keeps_selection() {
-        let db = Db::open_in_memory().unwrap();
+        let db = Db::open_in_memory("test").unwrap();
         db.create_task(None, "other", None, default_status(&db))
             .unwrap();
         let target = db
@@ -2224,7 +2240,7 @@ mod tests {
     // Then: the task keeps its original title and the mode returns to Tree
     #[test]
     fn submitting_blank_rename_is_a_cancel() {
-        let db = Db::open_in_memory().unwrap();
+        let db = Db::open_in_memory("test").unwrap();
         let target = db
             .create_task(None, "keep", None, default_status(&db))
             .unwrap();
@@ -2295,7 +2311,7 @@ mod tests {
     //       mode returns to Tree, and the cursor stays on the same task
     #[test]
     fn status_key_applies_status_and_keeps_selection() {
-        let db = Db::open_in_memory().unwrap();
+        let db = Db::open_in_memory("test").unwrap();
         db.create_task(None, "other", None, default_status(&db))
             .unwrap();
         let target = db
@@ -2325,7 +2341,7 @@ mod tests {
     // Then: the mode returns to Tree and the status is unchanged
     #[test]
     fn esc_cancels_status_menu_without_change() {
-        let db = Db::open_in_memory().unwrap();
+        let db = Db::open_in_memory("test").unwrap();
         let target = db
             .create_task(None, "t", None, default_status(&db))
             .unwrap();
@@ -2346,7 +2362,7 @@ mod tests {
     // Then: the menu stays open and the status is unchanged
     #[test]
     fn unbound_key_in_status_menu_is_ignored() {
-        let db = Db::open_in_memory().unwrap();
+        let db = Db::open_in_memory("test").unwrap();
         db.create_task(None, "t", None, default_status(&db))
             .unwrap();
         let mut app = app_for(&db, db.list_all().unwrap());
@@ -2365,7 +2381,7 @@ mod tests {
     //       display order, the mode stays Tree, and the cursor stays put
     #[test]
     fn shift_j_advances_status_to_next_in_display_order() {
-        let db = Db::open_in_memory().unwrap();
+        let db = Db::open_in_memory("test").unwrap();
         db.create_task(None, "other", None, default_status(&db))
             .unwrap();
         let target = db
@@ -2403,7 +2419,7 @@ mod tests {
     // Then: the task wraps to the first status in display order
     #[test]
     fn shift_j_from_last_status_wraps_to_first() {
-        let db = Db::open_in_memory().unwrap();
+        let db = Db::open_in_memory("test").unwrap();
         let target = db
             .create_task(None, "t", None, default_status(&db))
             .unwrap();
@@ -2425,7 +2441,7 @@ mod tests {
     // Then: the task moves back to the first status in display order
     #[test]
     fn shift_k_moves_status_to_previous_in_display_order() {
-        let db = Db::open_in_memory().unwrap();
+        let db = Db::open_in_memory("test").unwrap();
         let target = db
             .create_task(None, "t", None, default_status(&db))
             .unwrap();
@@ -2444,7 +2460,7 @@ mod tests {
     // Then: nothing happens and no error is raised
     #[test]
     fn status_cycle_on_empty_view_is_a_no_op() {
-        let db = Db::open_in_memory().unwrap();
+        let db = Db::open_in_memory("test").unwrap();
         let mut app = app_for(&db, vec![]);
 
         app.handle_key(&db, key::Key::Char('J')).unwrap();
@@ -2461,7 +2477,7 @@ mod tests {
     // Then: the created task carries that status id
     #[test]
     fn created_task_uses_default_status() {
-        let db = Db::open_in_memory().unwrap();
+        let db = Db::open_in_memory("test").unwrap();
         let statuses = db.list_statuses().unwrap();
         let ready = statuses.iter().find(|s| !s.is_default).unwrap().id;
         let mut app = App::new(vec![], statuses, ready);
@@ -2481,7 +2497,7 @@ mod tests {
     //       expected format
     #[test]
     fn t_opens_due_input_prefilled_with_current_due() {
-        let db = Db::open_in_memory().unwrap();
+        let db = Db::open_in_memory("test").unwrap();
         let target = db
             .create_task(None, "t", None, default_status(&db))
             .unwrap();
@@ -2504,7 +2520,7 @@ mod tests {
     // Then: the editor opens empty
     #[test]
     fn t_opens_empty_due_input_when_no_due_is_set() {
-        let db = Db::open_in_memory().unwrap();
+        let db = Db::open_in_memory("test").unwrap();
         db.create_task(None, "t", None, default_status(&db))
             .unwrap();
         let mut app = app_for(&db, db.list_all().unwrap());
@@ -2524,7 +2540,7 @@ mod tests {
     //       stays on the same task
     #[test]
     fn submitting_valid_due_persists_and_returns_to_tree() {
-        let db = Db::open_in_memory().unwrap();
+        let db = Db::open_in_memory("test").unwrap();
         db.create_task(None, "other", None, default_status(&db))
             .unwrap();
         let target = db
@@ -2550,7 +2566,7 @@ mod tests {
     // Then: the stored due is NULL again and the mode returns to Tree
     #[test]
     fn submitting_empty_due_clears_the_date() {
-        let db = Db::open_in_memory().unwrap();
+        let db = Db::open_in_memory("test").unwrap();
         let target = db
             .create_task(None, "t", None, default_status(&db))
             .unwrap();
@@ -2575,7 +2591,7 @@ mod tests {
     //       the stored due is unchanged
     #[test]
     fn submitting_invalid_due_keeps_input_open_with_text() {
-        let db = Db::open_in_memory().unwrap();
+        let db = Db::open_in_memory("test").unwrap();
         db.create_task(None, "t", None, default_status(&db))
             .unwrap();
         let mut app = app_for(&db, db.list_all().unwrap());
@@ -2625,7 +2641,7 @@ mod tests {
     //       row's label cell, and the active context switches accordingly
     #[test]
     fn s_uppercase_opens_status_manage_modal() {
-        let db = Db::open_in_memory().unwrap();
+        let db = Db::open_in_memory("test").unwrap();
         let mut app = app_for(&db, vec![]);
 
         open_manage(&mut app, &db);
@@ -2642,7 +2658,7 @@ mod tests {
     // Then: the mode stays StatusManage; no rename input opens
     #[test]
     fn tree_keys_do_not_leak_into_manage_modal() {
-        let db = Db::open_in_memory().unwrap();
+        let db = Db::open_in_memory("test").unwrap();
         db.create_task(None, "t", None, default_status(&db))
             .unwrap();
         let mut app = app_for(&db, db.list_all().unwrap());
@@ -2659,7 +2675,7 @@ mod tests {
     // Then: j/k clamp within the rows and h/l walk the columns
     #[test]
     fn manage_navigation_moves_selected_cell() {
-        let db = Db::open_in_memory().unwrap();
+        let db = Db::open_in_memory("test").unwrap();
         let mut app = app_for(&db, vec![]);
         open_manage(&mut app, &db);
 
@@ -2686,7 +2702,7 @@ mod tests {
     //       app statuses, and the modal stays open
     #[test]
     fn manage_enter_on_label_edits_and_saves() {
-        let db = Db::open_in_memory().unwrap();
+        let db = Db::open_in_memory("test").unwrap();
         let mut app = app_for(&db, vec![]);
         open_manage(&mut app, &db);
 
@@ -2710,7 +2726,7 @@ mod tests {
     // Then: the label is unchanged (blank input acts as a cancel)
     #[test]
     fn manage_blank_label_submit_is_a_cancel() {
-        let db = Db::open_in_memory().unwrap();
+        let db = Db::open_in_memory("test").unwrap();
         let mut app = app_for(&db, vec![]);
         open_manage(&mut app, &db);
 
@@ -2731,7 +2747,7 @@ mod tests {
     // Then: the kind steps open→done→cancelled, persisting each time
     #[test]
     fn manage_enter_on_kind_toggles_through_cycle() {
-        let db = Db::open_in_memory().unwrap();
+        let db = Db::open_in_memory("test").unwrap();
         let mut app = app_for(&db, vec![]);
         open_manage(&mut app, &db);
         press(&mut app, &db, "l");
@@ -2754,7 +2770,7 @@ mod tests {
     //       color at render time) and a notice warns about the unknown name
     #[test]
     fn manage_unknown_color_saves_with_warning() {
-        let db = Db::open_in_memory().unwrap();
+        let db = Db::open_in_memory("test").unwrap();
         let mut app = app_for(&db, vec![]);
         open_manage(&mut app, &db);
         press(&mut app, &db, "ll");
@@ -2779,7 +2795,7 @@ mod tests {
     //       because the hex spec parses to a real color
     #[test]
     fn manage_hex_color_saves_without_warning() {
-        let db = Db::open_in_memory().unwrap();
+        let db = Db::open_in_memory("test").unwrap();
         let mut app = app_for(&db, vec![]);
         open_manage(&mut app, &db);
         press(&mut app, &db, "ll");
@@ -2802,7 +2818,7 @@ mod tests {
     // Then: the status key becomes 'z' and the capture ends
     #[test]
     fn manage_key_capture_sets_new_key() {
-        let db = Db::open_in_memory().unwrap();
+        let db = Db::open_in_memory("test").unwrap();
         let mut app = app_for(&db, vec![]);
         open_manage(&mut app, &db);
         press(&mut app, &db, "lll");
@@ -2824,7 +2840,7 @@ mod tests {
     //       capture ends
     #[test]
     fn manage_key_capture_rejects_duplicate_key() {
-        let db = Db::open_in_memory().unwrap();
+        let db = Db::open_in_memory("test").unwrap();
         let mut app = app_for(&db, vec![]);
         open_manage(&mut app, &db);
         press(&mut app, &db, "lll");
@@ -2844,7 +2860,7 @@ mod tests {
     //       the first free key 'a', and the cursor moves onto its row
     #[test]
     fn manage_add_creates_status_with_defaults() {
-        let db = Db::open_in_memory().unwrap();
+        let db = Db::open_in_memory("test").unwrap();
         let mut app = app_for(&db, vec![]);
         open_manage(&mut app, &db);
 
@@ -2870,7 +2886,7 @@ mod tests {
     // Then: nothing is deleted and the notice reports the using-task count
     #[test]
     fn manage_delete_in_use_shows_count_message() {
-        let db = Db::open_in_memory().unwrap();
+        let db = Db::open_in_memory("test").unwrap();
         let statuses = db.list_statuses().unwrap();
         db.create_task(None, "t", None, statuses[1].id).unwrap();
         let mut app = app_for(&db, db.list_all().unwrap());
@@ -2890,7 +2906,7 @@ mod tests {
     // Then: nothing is deleted and a notice explains the refusal
     #[test]
     fn manage_delete_default_is_blocked_with_message() {
-        let db = Db::open_in_memory().unwrap();
+        let db = Db::open_in_memory("test").unwrap();
         let mut app = app_for(&db, vec![]);
         open_manage(&mut app, &db);
 
@@ -2908,7 +2924,7 @@ mod tests {
     //       the cursor stays on a valid row
     #[test]
     fn manage_delete_unused_removes_row() {
-        let db = Db::open_in_memory().unwrap();
+        let db = Db::open_in_memory("test").unwrap();
         let victim = db.list_statuses().unwrap()[1].id;
         let mut app = app_for(&db, vec![]);
         open_manage(&mut app, &db);
@@ -2928,7 +2944,7 @@ mod tests {
     //       and persistently, and the cursor follows the moved row
     #[test]
     fn manage_ctrl_j_moves_status_down_and_follows_it() {
-        let db = Db::open_in_memory().unwrap();
+        let db = Db::open_in_memory("test").unwrap();
         let mut app = app_for(&db, vec![]);
         open_manage(&mut app, &db);
 
@@ -2947,7 +2963,7 @@ mod tests {
     //       the app's default-for-new-tasks id follows
     #[test]
     fn manage_star_sets_default_status() {
-        let db = Db::open_in_memory().unwrap();
+        let db = Db::open_in_memory("test").unwrap();
         let mut app = app_for(&db, vec![]);
         open_manage(&mut app, &db);
         press(&mut app, &db, "j");
@@ -2972,7 +2988,7 @@ mod tests {
     // Then: both keys return the app to the Tree mode
     #[test]
     fn esc_and_q_close_manage_modal() {
-        let db = Db::open_in_memory().unwrap();
+        let db = Db::open_in_memory("test").unwrap();
         let mut app = app_for(&db, vec![]);
 
         open_manage(&mut app, &db);
@@ -2990,7 +3006,7 @@ mod tests {
     // Then: the notice is gone
     #[test]
     fn status_line_clears_on_next_key() {
-        let db = Db::open_in_memory().unwrap();
+        let db = Db::open_in_memory("test").unwrap();
         let mut app = app_for(&db, vec![]);
         open_manage(&mut app, &db);
         press(&mut app, &db, "D");
@@ -3025,7 +3041,7 @@ mod tests {
     //       its new position
     #[test]
     fn ctrl_j_moves_task_down_and_cursor_follows() {
-        let db = Db::open_in_memory().unwrap();
+        let db = Db::open_in_memory("test").unwrap();
         let (a, ..) = three_roots(&db);
         let mut app = app_for(&db, db.list_all().unwrap());
         app.select_task(a);
@@ -3043,7 +3059,7 @@ mod tests {
     // Then: nothing changes (no wrap-around, no error)
     #[test]
     fn ctrl_k_at_top_edge_is_a_no_op() {
-        let db = Db::open_in_memory().unwrap();
+        let db = Db::open_in_memory("test").unwrap();
         let (a, ..) = three_roots(&db);
         let mut app = app_for(&db, db.list_all().unwrap());
         app.select_task(a);
@@ -3061,7 +3077,7 @@ mod tests {
     //       the cursor stays on b
     #[test]
     fn alt_l_indents_under_preceding_sibling_and_expands_it() {
-        let db = Db::open_in_memory().unwrap();
+        let db = Db::open_in_memory("test").unwrap();
         let (a, b, _) = three_roots(&db);
         let mut app = app_for(&db, db.list_all().unwrap());
         app.select_task(b);
@@ -3085,7 +3101,7 @@ mod tests {
     // Then: nothing changes
     #[test]
     fn alt_l_on_first_sibling_is_a_no_op() {
-        let db = Db::open_in_memory().unwrap();
+        let db = Db::open_in_memory("test").unwrap();
         let (a, ..) = three_roots(&db);
         let mut app = app_for(&db, db.list_all().unwrap());
         app.select_task(a);
@@ -3103,7 +3119,7 @@ mod tests {
     //       the cursor stays on x
     #[test]
     fn alt_h_outdents_to_after_old_parent() {
-        let db = Db::open_in_memory().unwrap();
+        let db = Db::open_in_memory("test").unwrap();
         let status = default_status(&db);
         let a = db.create_task(None, "a", None, status).unwrap().id;
         db.create_task(None, "b", None, status).unwrap();
@@ -3125,7 +3141,7 @@ mod tests {
     // Then: nothing changes (there is no level above the roots)
     #[test]
     fn alt_h_on_root_task_is_a_no_op() {
-        let db = Db::open_in_memory().unwrap();
+        let db = Db::open_in_memory("test").unwrap();
         let (_, b, _) = three_roots(&db);
         let mut app = app_for(&db, db.list_all().unwrap());
         app.select_task(b);
@@ -3141,7 +3157,7 @@ mod tests {
     // Then: x stays a's child and the zoom is untouched
     #[test]
     fn alt_h_inside_zoom_does_not_escape_zoom_root() {
-        let db = Db::open_in_memory().unwrap();
+        let db = Db::open_in_memory("test").unwrap();
         let status = default_status(&db);
         let a = db.create_task(None, "a", None, status).unwrap().id;
         let x = db.create_task(Some(a), "x", None, status).unwrap().id;
@@ -3170,7 +3186,7 @@ mod tests {
     //       appears in the status line, and nothing is deleted yet
     #[test]
     fn shift_d_asks_for_confirmation_with_subtree_count() {
-        let db = Db::open_in_memory().unwrap();
+        let db = Db::open_in_memory("test").unwrap();
         let status = default_status(&db);
         let a = db.create_task(None, "a", None, status).unwrap().id;
         db.create_task(Some(a), "x", None, status).unwrap();
@@ -3195,7 +3211,7 @@ mod tests {
     //       task and points at undo
     #[test]
     fn shift_d_on_leaf_deletes_immediately_and_selects_next_sibling() {
-        let db = Db::open_in_memory().unwrap();
+        let db = Db::open_in_memory("test").unwrap();
         let (_, b, c) = three_roots(&db);
         let mut app = app_for(&db, db.list_all().unwrap());
         app.select_task(b);
@@ -3220,7 +3236,7 @@ mod tests {
     //       the mode returns to Tree, and the status line reports the count
     #[test]
     fn y_confirms_subtree_delete_and_selects_next_sibling() {
-        let db = Db::open_in_memory().unwrap();
+        let db = Db::open_in_memory("test").unwrap();
         let (_, b, c) = three_roots(&db);
         db.create_task(Some(b), "x", None, default_status(&db))
             .unwrap();
@@ -3244,7 +3260,7 @@ mod tests {
     // Then: the cursor falls back to the parent a
     #[test]
     fn delete_only_child_selects_parent() {
-        let db = Db::open_in_memory().unwrap();
+        let db = Db::open_in_memory("test").unwrap();
         let status = default_status(&db);
         let a = db.create_task(None, "a", None, status).unwrap().id;
         let x = db.create_task(Some(a), "x", None, status).unwrap().id;
@@ -3265,7 +3281,7 @@ mod tests {
     // Then: nothing is deleted and the mode returns to Tree
     #[test]
     fn any_other_key_cancels_subtree_delete() {
-        let db = Db::open_in_memory().unwrap();
+        let db = Db::open_in_memory("test").unwrap();
         let (_, b, _) = three_roots(&db);
         db.create_task(Some(b), "x", None, default_status(&db))
             .unwrap();
@@ -3285,7 +3301,7 @@ mod tests {
     // Then: the mode stays Tree (there is nothing to delete)
     #[test]
     fn shift_d_on_empty_view_is_a_no_op() {
-        let db = Db::open_in_memory().unwrap();
+        let db = Db::open_in_memory("test").unwrap();
         let mut app = app_for(&db, vec![]);
 
         press(&mut app, &db, "D");
@@ -3299,7 +3315,7 @@ mod tests {
     // Then: the view is empty and no cursor row remains (no panic)
     #[test]
     fn delete_last_task_leaves_empty_view() {
-        let db = Db::open_in_memory().unwrap();
+        let db = Db::open_in_memory("test").unwrap();
         db.create_task(None, "only", None, default_status(&db))
             .unwrap();
         let mut app = app_for(&db, db.list_all().unwrap());
@@ -3316,7 +3332,7 @@ mod tests {
     // Then: the zoom root stays a and the cursor lands on the sibling y
     #[test]
     fn delete_inside_zoom_keeps_zoom_root() {
-        let db = Db::open_in_memory().unwrap();
+        let db = Db::open_in_memory("test").unwrap();
         let status = default_status(&db);
         let a = db.create_task(None, "a", None, status).unwrap().id;
         let x = db.create_task(Some(a), "x", None, status).unwrap().id;
@@ -3358,7 +3374,7 @@ mod tests {
     //       and the status line names the undone action
     #[test]
     fn u_undoes_delete_expands_ancestors_and_selects_restored_task() {
-        let db = Db::open_in_memory().unwrap();
+        let db = Db::open_in_memory("test").unwrap();
         let status = default_status(&db);
         let a = db.create_task(None, "a", None, status).unwrap().id;
         let x = db.create_task(Some(a), "x", None, status).unwrap().id;
@@ -3387,7 +3403,7 @@ mod tests {
     // Then: nothing happens except a "nothing to undo" notice
     #[test]
     fn u_with_empty_history_reports_nothing_to_undo() {
-        let db = Db::open_in_memory().unwrap();
+        let db = Db::open_in_memory("test").unwrap();
         let mut app = app_for(&db, vec![]);
 
         press(&mut app, &db, "u");
@@ -3403,7 +3419,7 @@ mod tests {
     //       the status line names the undone creation
     #[test]
     fn u_after_create_removes_task_and_reports() {
-        let db = Db::open_in_memory().unwrap();
+        let db = Db::open_in_memory("test").unwrap();
         let mut app = app_for(&db, vec![]);
         app.run_command(id::CREATE_TASK);
         press(&mut app, &db, "t");
@@ -3417,6 +3433,31 @@ mod tests {
         assert_eq!(app.status_line.as_deref(), Some("undid: create \"t\""));
     }
 
+    // Tests that undoing another process's step names who made it.
+    // Given: a file database where a second handle (actor "mcp:test")
+    //        created task "X", and the TUI app loaded on its own handle
+    // When: "u" is pressed in the TUI
+    // Then: the task is gone and the status line reads
+    //       `undid (mcp:test): create "X"`
+    #[test]
+    fn u_on_another_actors_step_names_the_actor() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("stask.db");
+        let db = Db::open(&path, "tui").unwrap();
+        let mcp = Db::open(&path, "mcp:test").unwrap();
+        let status = mcp.default_status_id().unwrap();
+        mcp.create_task(None, "X", None, status).unwrap();
+        let mut app = app_for(&db, db.list_all().unwrap());
+
+        press(&mut app, &db, "u");
+
+        assert!(db.list_all().unwrap().is_empty());
+        assert_eq!(
+            app.status_line.as_deref(),
+            Some("undid (mcp:test): create \"X\"")
+        );
+    }
+
     // Tests that undo drops the zoom when the restored task is outside it.
     // Given: two roots a and b, with a deleted through the engine and the
     //        app zoomed on b
@@ -3425,7 +3466,7 @@ mod tests {
     //       cursor lands on it
     #[test]
     fn u_unzooms_when_restored_task_is_outside_zoom() {
-        let db = Db::open_in_memory().unwrap();
+        let db = Db::open_in_memory("test").unwrap();
         let status = default_status(&db);
         let a = db.create_task(None, "a", None, status).unwrap().id;
         let b = db.create_task(None, "b", None, status).unwrap().id;
@@ -3448,7 +3489,7 @@ mod tests {
     // Then: the zoom stays on b and the cursor lands on the restored x
     #[test]
     fn u_keeps_zoom_when_restored_task_is_inside_zoom() {
-        let db = Db::open_in_memory().unwrap();
+        let db = Db::open_in_memory("test").unwrap();
         let status = default_status(&db);
         let b = db.create_task(None, "b", None, status).unwrap().id;
         let x = db.create_task(Some(b), "x", None, status).unwrap().id;
@@ -3470,7 +3511,7 @@ mod tests {
     //       action; a further "U" reports nothing to redo
     #[test]
     fn shift_u_redoes_the_undone_delete() {
-        let db = Db::open_in_memory().unwrap();
+        let db = Db::open_in_memory("test").unwrap();
         let a = db
             .create_task(None, "a", None, default_status(&db))
             .unwrap()
@@ -3497,7 +3538,7 @@ mod tests {
     //       status line names the undone action
     #[test]
     fn u_after_status_edit_reloads_statuses() {
-        let db = Db::open_in_memory().unwrap();
+        let db = Db::open_in_memory("test").unwrap();
         let victim = db.list_statuses().unwrap()[1].id;
         let old_label = db.list_statuses().unwrap()[1].label.clone();
         db.update_status_label(victim, "renamed").unwrap();
@@ -3526,7 +3567,7 @@ mod tests {
     //       the status line names the session, and "U" reapplies it whole
     #[test]
     fn u_after_modal_close_reverts_whole_session() {
-        let db = Db::open_in_memory().unwrap();
+        let db = Db::open_in_memory("test").unwrap();
         let statuses_before = db.list_statuses().unwrap();
         let mut app = app_for(&db, vec![]);
         open_manage(&mut app, &db);
@@ -3553,7 +3594,7 @@ mod tests {
     //       reports there is nothing to undo
     #[test]
     fn modal_undo_does_not_descend_into_pre_modal_history() {
-        let db = Db::open_in_memory().unwrap();
+        let db = Db::open_in_memory("test").unwrap();
         let mut app = app_for(&db, vec![]);
         app.run_command(id::CREATE_TASK);
         press(&mut app, &db, "t");
@@ -3574,7 +3615,7 @@ mod tests {
     //       the edit; the redo brings the new label back
     #[test]
     fn modal_undo_and_redo_step_through_session_edits() {
-        let db = Db::open_in_memory().unwrap();
+        let db = Db::open_in_memory("test").unwrap();
         let old_label = db.list_statuses().unwrap()[0].label.clone();
         let mut app = app_for(&db, vec![]);
         open_manage(&mut app, &db);
@@ -3600,7 +3641,7 @@ mod tests {
     //       "edit statuses" step was recorded in either direction
     #[test]
     fn modal_without_edits_leaves_history_untouched() {
-        let db = Db::open_in_memory().unwrap();
+        let db = Db::open_in_memory("test").unwrap();
         let mut app = app_for(&db, vec![]);
         app.run_command(id::CREATE_TASK);
         press(&mut app, &db, "t");
@@ -3623,7 +3664,7 @@ mod tests {
     // Then: the added status is gone and the cursor sits on a valid row
     #[test]
     fn modal_undo_of_add_clamps_cursor_row() {
-        let db = Db::open_in_memory().unwrap();
+        let db = Db::open_in_memory("test").unwrap();
         let mut app = app_for(&db, vec![]);
         open_manage(&mut app, &db);
         press(&mut app, &db, "n");
@@ -3645,7 +3686,7 @@ mod tests {
     //       and stays in Tree mode
     #[test]
     fn e_requests_note_edit_for_selected_task() {
-        let db = Db::open_in_memory().unwrap();
+        let db = Db::open_in_memory("test").unwrap();
         db.create_task(None, "other", None, default_status(&db))
             .unwrap();
         let target = db
@@ -3666,7 +3707,7 @@ mod tests {
     // Then: no note edit is requested
     #[test]
     fn e_on_empty_view_requests_nothing() {
-        let db = Db::open_in_memory().unwrap();
+        let db = Db::open_in_memory("test").unwrap();
         let mut app = app_for(&db, vec![]);
 
         app.handle_key(&db, key::Key::Char('e')).unwrap();
@@ -3691,7 +3732,7 @@ mod tests {
     //       is unchanged
     #[test]
     fn y_yanks_subtree_and_reports_its_size() {
-        let db = Db::open_in_memory().unwrap();
+        let db = Db::open_in_memory("test").unwrap();
         let (_, b, _) = three_roots_with_b_subtree(&db);
         let mut app = app_for(&db, db.list_all().unwrap());
         app.select_task(b);
@@ -3710,7 +3751,7 @@ mod tests {
     //       reports that nothing was yanked
     #[test]
     fn y_on_empty_tree_does_nothing() {
-        let db = Db::open_in_memory().unwrap();
+        let db = Db::open_in_memory("test").unwrap();
         let mut app = app_for(&db, vec![]);
 
         press(&mut app, &db, "y");
@@ -3742,7 +3783,7 @@ mod tests {
     //       unchanged
     #[test]
     fn p_with_empty_register_reports_nothing_yanked() {
-        let db = Db::open_in_memory().unwrap();
+        let db = Db::open_in_memory("test").unwrap();
         three_roots(&db);
         let mut app = app_for(&db, db.list_all().unwrap());
         let tasks_before = db.list_all().unwrap();
@@ -3762,7 +3803,7 @@ mod tests {
     //       names what was pasted
     #[test]
     fn p_pastes_copy_after_selected_task_and_selects_it() {
-        let db = Db::open_in_memory().unwrap();
+        let db = Db::open_in_memory("test").unwrap();
         let (a, b, _) = three_roots_with_b_subtree(&db);
         let mut app = app_for(&db, db.list_all().unwrap());
         app.select_task(b);
@@ -3788,7 +3829,7 @@ mod tests {
     // Then: the full copy of b is pasted after c
     #[test]
     fn p_pastes_after_the_yanked_task_was_deleted() {
-        let db = Db::open_in_memory().unwrap();
+        let db = Db::open_in_memory("test").unwrap();
         let (_, b, _) = three_roots_with_b_subtree(&db);
         let mut app = app_for(&db, db.list_all().unwrap());
         app.select_task(b);
@@ -3812,7 +3853,7 @@ mod tests {
     //       as before the paste
     #[test]
     fn u_after_p_removes_the_whole_copy() {
-        let db = Db::open_in_memory().unwrap();
+        let db = Db::open_in_memory("test").unwrap();
         let (_, b, _) = three_roots_with_b_subtree(&db);
         let mut app = app_for(&db, db.list_all().unwrap());
         app.select_task(b);
@@ -3832,7 +3873,7 @@ mod tests {
     //       is visible, and the cursor sits on the copy
     #[test]
     fn shift_p_pastes_copy_as_last_child_and_expands_parent() {
-        let db = Db::open_in_memory().unwrap();
+        let db = Db::open_in_memory("test").unwrap();
         let (a, b, _) = three_roots_with_b_subtree(&db);
         let mut app = app_for(&db, db.list_all().unwrap());
         app.select_task(a);
@@ -3855,7 +3896,7 @@ mod tests {
     //       the original
     #[test]
     fn p_twice_pastes_two_distinct_copies() {
-        let db = Db::open_in_memory().unwrap();
+        let db = Db::open_in_memory("test").unwrap();
         let (_, b, _) = three_roots_with_b_subtree(&db);
         let mut app = app_for(&db, db.list_all().unwrap());
         app.select_task(b);
@@ -3877,7 +3918,7 @@ mod tests {
     // Then: the pasted copy is of b (with x and y), not of a
     #[test]
     fn y_again_overwrites_the_register() {
-        let db = Db::open_in_memory().unwrap();
+        let db = Db::open_in_memory("test").unwrap();
         let (a, b, _) = three_roots_with_b_subtree(&db);
         let mut app = app_for(&db, db.list_all().unwrap());
         app.select_task(a);
@@ -3901,7 +3942,7 @@ mod tests {
     //       and does not include itself
     #[test]
     fn shift_p_into_own_subtree_copies_the_yank_time_snapshot() {
-        let db = Db::open_in_memory().unwrap();
+        let db = Db::open_in_memory("test").unwrap();
         let (_, b, _) = three_roots_with_b_subtree(&db);
         let mut app = app_for(&db, db.list_all().unwrap());
         app.select_task(b);
@@ -3922,7 +3963,7 @@ mod tests {
     // Then: a copy of a is created at the root level and selected
     #[test]
     fn p_into_empty_tree_creates_root_copy_and_selects_it() {
-        let db = Db::open_in_memory().unwrap();
+        let db = Db::open_in_memory("test").unwrap();
         db.create_task(None, "a", None, default_status(&db))
             .unwrap();
         let mut app = app_for(&db, db.list_all().unwrap());
@@ -3970,7 +4011,7 @@ mod tests {
     //       Open, the mode returns to Tree, and the done task's row is gone
     #[test]
     fn f_then_o_hides_finished_tasks_in_tree() {
-        let db = Db::open_in_memory().unwrap();
+        let db = Db::open_in_memory("test").unwrap();
         let done = db
             .create_task(None, "done work", None, done_status(&db))
             .unwrap();
@@ -3999,7 +4040,7 @@ mod tests {
     //       left in the tree
     #[test]
     fn f_then_status_key_filters_tree_to_that_status() {
-        let db = Db::open_in_memory().unwrap();
+        let db = Db::open_in_memory("test").unwrap();
         db.create_task(None, "other", None, default_status(&db))
             .unwrap();
         let statuses = db.list_statuses().unwrap();
@@ -4020,7 +4061,7 @@ mod tests {
     // Then: the mode returns to Tree and the filter is unchanged
     #[test]
     fn esc_cancels_filter_menu_without_change() {
-        let db = Db::open_in_memory().unwrap();
+        let db = Db::open_in_memory("test").unwrap();
         let mut app = app_for(&db, vec![]);
         press(&mut app, &db, "f");
 
@@ -4037,7 +4078,7 @@ mod tests {
     // Then: the menu stays open and the filter is unchanged
     #[test]
     fn unbound_key_in_filter_menu_is_ignored() {
-        let db = Db::open_in_memory().unwrap();
+        let db = Db::open_in_memory("test").unwrap();
         let mut app = app_for(&db, vec![]);
 
         press(&mut app, &db, "fz");
@@ -4055,7 +4096,7 @@ mod tests {
     //       empty query means "filter and sort only"
     #[test]
     fn slash_opens_query_with_all_tasks_under_filter() {
-        let db = Db::open_in_memory().unwrap();
+        let db = Db::open_in_memory("test").unwrap();
         db.create_task(None, "open work", None, default_status(&db))
             .unwrap();
         db.create_task(None, "done work", None, done_status(&db))
@@ -4075,7 +4116,7 @@ mod tests {
     // Then: after "de" both tasks match; after "des" only "design" is left
     #[test]
     fn typing_in_query_edit_reruns_search_incrementally() {
-        let db = Db::open_in_memory().unwrap();
+        let db = Db::open_in_memory("test").unwrap();
         let status = default_status(&db);
         db.create_task(None, "design", None, status).unwrap();
         db.create_task(None, "deploy", None, status).unwrap();
@@ -4094,7 +4135,7 @@ mod tests {
     // Then: only the task with the note hit remains in the results
     #[test]
     fn query_finds_japanese_word_in_note() {
-        let db = Db::open_in_memory().unwrap();
+        let db = Db::open_in_memory("test").unwrap();
         let status = default_status(&db);
         let hit = db.create_task(None, "auth", None, status).unwrap();
         db.set_note(hit.id, "JWT の設計を検討").unwrap();
@@ -4112,7 +4153,7 @@ mod tests {
     // Then: the mode returns to Tree
     #[test]
     fn esc_in_query_edit_returns_to_tree() {
-        let db = Db::open_in_memory().unwrap();
+        let db = Db::open_in_memory("test").unwrap();
         let mut app = app_for(&db, vec![]);
         press(&mut app, &db, "/");
 
@@ -4128,7 +4169,7 @@ mod tests {
     //       each movement, clamped to the result range
     #[test]
     fn enter_switches_to_browse_where_jk_and_gg_ge_move() {
-        let db = Db::open_in_memory().unwrap();
+        let db = Db::open_in_memory("test").unwrap();
         let status = default_status(&db);
         for title in ["a", "b", "c"] {
             db.create_task(None, title, None, status).unwrap();
@@ -4159,7 +4200,7 @@ mod tests {
     //       cursor at its end, ready to continue typing
     #[test]
     fn slash_in_browse_reopens_edit_with_text_preserved() {
-        let db = Db::open_in_memory().unwrap();
+        let db = Db::open_in_memory("test").unwrap();
         db.create_task(None, "design", None, default_status(&db))
             .unwrap();
         let mut app = app_for(&db, db.list_all().unwrap());
@@ -4182,7 +4223,7 @@ mod tests {
     //       task last, and the focus returns to Browse
     #[test]
     fn comma_then_d_sorts_results_by_due() {
-        let db = Db::open_in_memory().unwrap();
+        let db = Db::open_in_memory("test").unwrap();
         let status = default_status(&db);
         let b = db.create_task(None, "b", None, status).unwrap();
         db.set_due(b.id, Some("2026-02-01")).unwrap();
@@ -4211,7 +4252,7 @@ mod tests {
     // Then: the focus returns to Browse with the sort unchanged
     #[test]
     fn esc_cancels_sort_menu_without_change() {
-        let db = Db::open_in_memory().unwrap();
+        let db = Db::open_in_memory("test").unwrap();
         let mut app = app_for(&db, vec![]);
         press(&mut app, &db, "/");
         app.handle_key(&db, key::Key::Enter).unwrap();
@@ -4232,7 +4273,7 @@ mod tests {
     //       Open (so the tree follows), and the focus is Browse
     #[test]
     fn f_in_browse_refilters_results_and_tree() {
-        let db = Db::open_in_memory().unwrap();
+        let db = Db::open_in_memory("test").unwrap();
         db.create_task(None, "open work", None, default_status(&db))
             .unwrap();
         db.create_task(None, "done work", None, done_status(&db))
@@ -4259,7 +4300,7 @@ mod tests {
     // Then: both keys return the app to the Tree mode
     #[test]
     fn q_and_esc_close_query_browse() {
-        let db = Db::open_in_memory().unwrap();
+        let db = Db::open_in_memory("test").unwrap();
         let mut app = app_for(&db, vec![]);
 
         press(&mut app, &db, "/");
@@ -4282,7 +4323,7 @@ mod tests {
     //       pasted after a
     #[test]
     fn y_in_query_browse_yanks_result_for_pasting_in_tree() {
-        let db = Db::open_in_memory().unwrap();
+        let db = Db::open_in_memory("test").unwrap();
         three_roots_with_b_subtree(&db);
         let mut app = app_for(&db, db.list_all().unwrap());
         press(&mut app, &db, "/b");
@@ -4309,7 +4350,7 @@ mod tests {
     //       untouched — the query view is read-only
     #[test]
     fn edit_keys_are_inert_while_browsing() {
-        let db = Db::open_in_memory().unwrap();
+        let db = Db::open_in_memory("test").unwrap();
         db.create_task(None, "keep", None, default_status(&db))
             .unwrap();
         let mut app = app_for(&db, db.list_all().unwrap());
@@ -4333,7 +4374,7 @@ mod tests {
     //       outside it), expands the target's ancestors and selects it
     #[test]
     fn enter_jumps_to_result_expanding_ancestors_and_unzooming() {
-        let db = Db::open_in_memory().unwrap();
+        let db = Db::open_in_memory("test").unwrap();
         let status = default_status(&db);
         let a = db.create_task(None, "a", None, status).unwrap().id;
         let x = db.create_task(Some(a), "x", None, status).unwrap().id;
@@ -4361,7 +4402,7 @@ mod tests {
     // Then: the zoom stays on a and the cursor lands on x
     #[test]
     fn enter_jump_inside_zoom_keeps_zoom_root() {
-        let db = Db::open_in_memory().unwrap();
+        let db = Db::open_in_memory("test").unwrap();
         let status = default_status(&db);
         let a = db.create_task(None, "a", None, status).unwrap().id;
         let x = db.create_task(Some(a), "x", None, status).unwrap().id;
@@ -4385,7 +4426,7 @@ mod tests {
     //       there is nothing to jump to)
     #[test]
     fn browse_with_no_matches_ignores_movement_and_jump() {
-        let db = Db::open_in_memory().unwrap();
+        let db = Db::open_in_memory("test").unwrap();
         db.create_task(None, "design", None, default_status(&db))
             .unwrap();
         let mut app = app_for(&db, db.list_all().unwrap());
@@ -4408,7 +4449,7 @@ mod tests {
     //       reports that nothing was yanked
     #[test]
     fn y_in_browse_with_no_matches_yanks_nothing() {
-        let db = Db::open_in_memory().unwrap();
+        let db = Db::open_in_memory("test").unwrap();
         db.create_task(None, "design", None, default_status(&db))
             .unwrap();
         let mut app = app_for(&db, db.list_all().unwrap());
@@ -4478,7 +4519,7 @@ mod tests {
     //       border
     #[test]
     fn query_popup_carries_the_header_and_a_prompt_above_the_results() {
-        let db = Db::open_in_memory().unwrap();
+        let db = Db::open_in_memory("test").unwrap();
         let mut app = app_for(&db, vec![]);
         press(&mut app, &db, "/design");
 
@@ -4511,7 +4552,7 @@ mod tests {
     //       the border follows it, and the matching bindings come below
     #[test]
     fn help_filter_prompt_sits_above_the_bindings() {
-        let db = Db::open_in_memory().unwrap();
+        let db = Db::open_in_memory("test").unwrap();
         let mut app = app_for(&db, vec![]);
         press(&mut app, &db, "?/zoom");
 
@@ -4541,7 +4582,7 @@ mod tests {
     //       the border follows, and the table header sits below it
     #[test]
     fn status_cell_editor_keeps_its_prompt_above_the_table() {
-        let db = Db::open_in_memory().unwrap();
+        let db = Db::open_in_memory("test").unwrap();
         let mut app = app_for(&db, vec![]);
         open_manage(&mut app, &db);
         app.handle_key(&db, key::Key::Enter).unwrap();
@@ -4564,7 +4605,7 @@ mod tests {
     // Then: it reads as an action, not just a list of statuses
     #[test]
     fn status_manage_popup_title_names_the_screen() {
-        let db = Db::open_in_memory().unwrap();
+        let db = Db::open_in_memory("test").unwrap();
         let mut app = app_for(&db, vec![]);
         open_manage(&mut app, &db);
 
@@ -4577,7 +4618,7 @@ mod tests {
     // Then: it fits inside the border and ends with an ellipsis
     #[test]
     fn popup_title_is_cut_to_the_border_width() {
-        let db = Db::open_in_memory().unwrap();
+        let db = Db::open_in_memory("test").unwrap();
         let mut app = app_for(&db, vec![]);
         press(&mut app, &db, "/a very long search text indeed");
 
@@ -4610,7 +4651,7 @@ mod tests {
     //       cannot draw its right half over the border
     #[test]
     fn popup_edge_blanks_a_half_covered_wide_char() {
-        let db = Db::open_in_memory().unwrap();
+        let db = Db::open_in_memory("test").unwrap();
         for _ in 0..5 {
             // "  a" puts the third character across columns 5 and 6, and the
             // popup border sits at column 6 on a 60 column screen.
@@ -4636,7 +4677,7 @@ mod tests {
     // Then: the popup title shows the active filter
     #[test]
     fn help_popup_title_shows_the_active_filter() {
-        let db = Db::open_in_memory().unwrap();
+        let db = Db::open_in_memory("test").unwrap();
         let mut app = app_for(&db, vec![]);
         press(&mut app, &db, "?/zoom");
         app.handle_key(&db, key::Key::Enter).unwrap();
@@ -4654,7 +4695,7 @@ mod tests {
     //       earlier results have scrolled out of the popup
     #[test]
     fn query_results_scroll_inside_the_popup() {
-        let db = Db::open_in_memory().unwrap();
+        let db = Db::open_in_memory("test").unwrap();
         for i in 0..20 {
             db.create_task(None, &format!("task {i}"), None, default_status(&db))
                 .unwrap();

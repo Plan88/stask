@@ -399,7 +399,7 @@ mod tests {
     const TODAY: &str = "2026-09-13";
 
     fn seeded_statuses() -> Vec<Status> {
-        Db::open_in_memory().unwrap().list_statuses().unwrap()
+        Db::open_in_memory("test").unwrap().list_statuses().unwrap()
     }
 
     fn task_titled(id: i64, parent_id: Option<i64>, title: &str, status_id: i64) -> Task {
