@@ -1688,6 +1688,7 @@ fn draw_popup_content(frame: &mut ratatui::Frame, app: &App, today: &str, area: 
                         task,
                         &app.statuses,
                         &app.tasks,
+                        &app.rollup,
                         state.editor.text(),
                         today,
                     ))
