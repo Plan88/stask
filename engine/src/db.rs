@@ -110,25 +110,23 @@ CREATE INDEX undo_log_step ON undo_log(step_id, seq);
 PRAGMA user_version = 2;
 ";
 
-/// One undoable user action: the closed, mutually disjoint ranges of undolog
-/// entries it wrote, plus a human-readable description shown when it is
-/// undone or redone. A plain action writes a single range; closing an undo
-/// scope folds the session's surviving steps into one step carrying all of
-/// their ranges.
-struct UndoStep {
-    description: String,
-    ranges: Vec<(i64, i64)>,
-}
+/// How many steps the shared history keeps; the oldest go first.
+const HISTORY_LIMIT: i64 = 1000;
 
 /// What an undo or redo just did, so the UI can show the change: name it in
 /// a message and bring the touched tasks into view.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct UndoOutcome {
     /// Description of the original action, e.g. `delete "design the API"`.
     pub description: String,
     /// Ids of the task rows the replay touched (deduplicated). Some may no
     /// longer exist — undoing a create removes the task again.
     pub affected_task_ids: Vec<i64>,
+    /// Who made the step, e.g. "tui" or "mcp:claude-code".
+    pub actor: String,
+    /// Whether this handle made the step itself.
+    pub own: bool,
 }
 
 /// Everything the UI shows, read in one transaction so that statuses and
@@ -145,37 +143,77 @@ pub struct Snapshot {
     pub default_status_id: i64,
 }
 
-/// An open undo sub-session (e.g. while a modal editor is showing). It only
-/// scopes the in-memory history bookkeeping; the database never sees it, so
-/// a scope abandoned by a crash cannot affect stored data.
+/// An open undo sub-session (e.g. while a modal editor is showing). Only the
+/// boundary lives here, in memory; a scope abandoned by a crash leaves the
+/// stored history as ordinary steps.
 struct UndoScope {
-    /// undo_stack length when the scope opened; scoped undo never pops
-    /// below this boundary.
-    boundary: usize,
-    /// The outer redo stack, stashed away so that redo inside the scope can
-    /// only reach steps undone inside it.
-    saved_redo: Vec<UndoStep>,
+    /// Highest step id when the scope opened. Inside the scope, undo and
+    /// redo only reach this session's steps above it.
+    boundary: i64,
+}
+
+#[derive(Clone, Copy)]
+enum Direction {
+    Undo,
+    Redo,
+}
+
+/// Whether a history call may replay a step another session made (undo)
+/// or undid (redo).
+#[derive(Clone, Copy)]
+enum Permission {
+    Anyone,
+    OwnOnly,
+}
+
+/// The step an undo or redo targets.
+struct HistoryStep {
+    id: i64,
+    actor: String,
+    session: String,
+    description: String,
+    undone_by: Option<String>,
+}
+
+/// Why replaying a step stopped.
+enum ReplayError {
+    /// A row no longer matches the history (it is gone, or a restored id is
+    /// taken), because something wrote without recording it.
+    Diverged,
+    Failed(Error),
+}
+
+impl From<rusqlite::Error> for ReplayError {
+    fn from(err: rusqlite::Error) -> Self {
+        Self::Failed(err.into())
+    }
 }
 
 pub struct Db {
     conn: Connection,
-    // RefCell because history bookkeeping is interior to mutation methods
-    // that take &self; the connection is single-threaded anyway.
-    undo_stack: std::cell::RefCell<Vec<UndoStep>>,
-    redo_stack: std::cell::RefCell<Vec<UndoStep>>,
+    /// Who this handle acts for, e.g. "tui" or "mcp:claude-code". Stored
+    /// with every undo step, for display only.
+    actor: String,
+    /// Unique per open handle. Ownership checks ("is this my step?") compare
+    /// sessions, never actors: two TUIs share an actor but not a session.
+    session: String,
+    // RefCell because the scope is interior to methods that take &self; the
+    // connection is single-threaded anyway.
     undo_scope: std::cell::RefCell<Option<UndoScope>>,
 }
 
 impl Db {
-    pub fn open(path: &Path) -> Result<Self, Error> {
-        Self::init(Connection::open(path)?)
+    /// Opens the database at `path`, acting as `actor` (shown next to the
+    /// undo steps this handle records).
+    pub fn open(path: &Path, actor: &str) -> Result<Self, Error> {
+        Self::init(Connection::open(path)?, actor)
     }
 
-    pub fn open_in_memory() -> Result<Self, Error> {
-        Self::init(Connection::open_in_memory()?)
+    pub fn open_in_memory(actor: &str) -> Result<Self, Error> {
+        Self::init(Connection::open_in_memory()?, actor)
     }
 
-    fn init(conn: Connection) -> Result<Self, Error> {
+    fn init(conn: Connection, actor: &str) -> Result<Self, Error> {
         // FK enforcement is per-connection opt-in in SQLite; the bundled build
         // happens to default it on, but we must not depend on that.
         conn.execute_batch("PRAGMA foreign_keys = ON")?;
@@ -187,16 +225,16 @@ impl Db {
         create_undo_log(&conn)?;
         Ok(Self {
             conn,
-            undo_stack: std::cell::RefCell::new(Vec::new()),
-            redo_stack: std::cell::RefCell::new(Vec::new()),
+            actor: actor.to_string(),
+            session: new_session_id(),
             undo_scope: std::cell::RefCell::new(None),
         })
     }
 
     /// Runs one user action as one transaction and, if it changed any rows,
-    /// one undo step. A failure inside rolls the transaction back, which
-    /// also discards the undolog entries it wrote (the TEMP log is
-    /// transactional like any table), so no half-recorded step can exist.
+    /// as one step of the shared history. The step row is written first so
+    /// the triggers can file every row change under it; a failure rolls all
+    /// of it back, so no half-recorded step can exist.
     ///
     /// Actions take their timestamps (`now_timestamp`) inside the closure,
     /// under the write lock, so that `updated_at` follows commit order even
@@ -204,28 +242,44 @@ impl Db {
     ///
     /// The action returns its value together with the step's description.
     /// Building the description inside the transaction means the titles and
-    /// labels it names are the ones the action actually changed, even when
-    /// another connection writes in between.
+    /// labels it names are the ones the action actually changed.
     fn with_action<T>(
         &self,
         action: impl FnOnce(&rusqlite::Transaction<'_>) -> Result<(T, String), Error>,
     ) -> Result<T, Error> {
-        let seq_before = self.max_undolog_seq()?;
         let tx = self.begin_write()?;
+        tx.execute(
+            "INSERT INTO undo_steps (actor, session, description, state)
+             VALUES (?1, ?2, '', 'done')",
+            rusqlite::params![self.actor, self.session],
+        )?;
+        let step_id = tx.last_insert_rowid();
+        set_undo_ctx(&tx, Some(step_id))?;
         let (value, description) = action(&tx)?;
-        tx.commit()?;
-        let seq_after = self.max_undolog_seq()?;
-        // An action that touched no rows (e.g. a move at the edge of its
-        // group) is not recorded: undoing it would visibly do nothing,
-        // which reads as a broken undo. It does not clear the redo stack
-        // either, since no data changed.
-        if seq_after > seq_before {
-            self.undo_stack.borrow_mut().push(UndoStep {
-                description,
-                ranges: vec![(seq_before + 1, seq_after)],
-            });
-            self.redo_stack.borrow_mut().clear();
+        let logged: i64 = tx.query_row(
+            "SELECT COUNT(*) FROM undo_log WHERE step_id = ?1",
+            [step_id],
+            |row| row.get(0),
+        )?;
+        if logged == 0 {
+            // Nothing changed (e.g. a move at the edge of its group). Rolling
+            // back drops the empty step, so undo never visibly does nothing,
+            // and other processes see no commit to reload for.
+            return Ok(value);
         }
+        tx.execute(
+            "UPDATE undo_steps SET description = ?1 WHERE id = ?2",
+            rusqlite::params![description, step_id],
+        )?;
+        // History is one line for everyone: a new edit ends every redo.
+        tx.execute("DELETE FROM undo_steps WHERE state = 'undone'", [])?;
+        tx.execute(
+            "DELETE FROM undo_steps WHERE id IN
+               (SELECT id FROM undo_steps ORDER BY id DESC LIMIT -1 OFFSET ?1)",
+            [HISTORY_LIMIT],
+        )?;
+        set_undo_ctx(&tx, None)?;
+        tx.commit()?;
         Ok(value)
     }
 
@@ -249,15 +303,6 @@ impl Db {
         Ok(self.conn.unchecked_transaction()?)
     }
 
-    fn max_undolog_seq(&self) -> Result<i64, Error> {
-        let seq = self
-            .conn
-            .query_row("SELECT COALESCE(MAX(seq), 0) FROM undolog", [], |row| {
-                row.get(0)
-            })?;
-        Ok(seq)
-    }
-
     /// A counter that changes whenever another connection commits a change
     /// to the database file; this connection's own commits leave it alone.
     /// Polling it tells a long-running UI when to reload.
@@ -268,131 +313,140 @@ impl Db {
     }
 
     /// Opens an undo sub-session: until the matching end_undo_scope, undo
-    /// and redo only reach steps recorded inside the scope. Scopes do not
-    /// nest.
+    /// and redo only reach this session's steps recorded inside the scope.
+    /// Scopes do not nest.
     pub fn begin_undo_scope(&self) -> Result<(), Error> {
         let mut scope = self.undo_scope.borrow_mut();
         if scope.is_some() {
             return Err(Error::UndoScopeAlreadyActive);
         }
-        *scope = Some(UndoScope {
-            boundary: self.undo_stack.borrow().len(),
-            saved_redo: std::mem::take(&mut *self.redo_stack.borrow_mut()),
-        });
+        let boundary =
+            self.conn
+                .query_row("SELECT COALESCE(MAX(id), 0) FROM undo_steps", [], |row| {
+                    row.get(0)
+                })?;
+        *scope = Some(UndoScope { boundary });
         Ok(())
     }
 
-    /// Closes the current undo scope. The edits that survived it (were not
-    /// undone) are folded into a single outer undo step described by
-    /// `description`; if none survived, the history is left as if the scope
-    /// had never been opened.
+    /// Closes the current undo scope. This session's steps undone inside it
+    /// are dropped, so they cannot be redone from outside. Its surviving
+    /// steps are merged into one step described by `description` — one per
+    /// unbroken run, since another session's step in between must stay
+    /// separately undoable.
     pub fn end_undo_scope(&self, description: &str) -> Result<(), Error> {
         let Some(scope) = self.undo_scope.borrow_mut().take() else {
             return Err(Error::UndoScopeNotActive);
         };
-        let mut undo_stack = self.undo_stack.borrow_mut();
-        let surviving = undo_stack.split_off(scope.boundary);
-        let mut redo_stack = self.redo_stack.borrow_mut();
-        if surviving.is_empty() {
-            // Everything the session did was undone again, so to the outer
-            // history it never happened — the stashed redo is still valid.
-            *redo_stack = scope.saved_redo;
-        } else {
-            // The session counts as one fresh edit: like any edit it
-            // discards the outer redo branch, and the in-scope redo
-            // counters must not leak outside their scope.
-            redo_stack.clear();
-            undo_stack.push(UndoStep {
-                description: description.to_string(),
-                ranges: surviving.into_iter().flat_map(|s| s.ranges).collect(),
-            });
-        }
-        Ok(())
-    }
-
-    /// Reverts the most recent action and moves it to the redo stack.
-    /// Returns None when there is nothing to undo — inside an undo scope,
-    /// that includes every step older than the scope.
-    pub fn undo(&self) -> Result<Option<UndoOutcome>, Error> {
-        if let Some(scope) = self.undo_scope.borrow().as_ref()
-            && self.undo_stack.borrow().len() <= scope.boundary
-        {
-            return Ok(None);
-        }
-        self.apply_step(&self.undo_stack, &self.redo_stack)
-    }
-
-    /// Re-applies the most recently undone action and moves it back to the
-    /// undo stack. Returns None when there is nothing to redo.
-    pub fn redo(&self) -> Result<Option<UndoOutcome>, Error> {
-        self.apply_step(&self.redo_stack, &self.undo_stack)
-    }
-
-    /// Pops the top step off `source`, replays its logged reverse SQL, and
-    /// pushes the range that replay itself logged onto `target`. That
-    /// captured counter-range is what makes undo and redo symmetric: undoing
-    /// a step records exactly how to redo it, and vice versa.
-    fn apply_step(
-        &self,
-        source: &std::cell::RefCell<Vec<UndoStep>>,
-        target: &std::cell::RefCell<Vec<UndoStep>>,
-    ) -> Result<Option<UndoOutcome>, Error> {
-        let Some(step) = source.borrow_mut().pop() else {
-            return Ok(None);
-        };
-        match self.replay_step(&step) {
-            Ok((first_seq, last_seq, affected_task_ids)) => {
-                target.borrow_mut().push(UndoStep {
-                    description: step.description.clone(),
-                    ranges: vec![(first_seq, last_seq)],
-                });
-                Ok(Some(UndoOutcome {
-                    description: step.description,
-                    affected_task_ids,
-                }))
-            }
-            Err(err) => {
-                // The transaction rolled back, so the step still applies
-                // cleanly; keep it instead of silently losing history.
-                source.borrow_mut().push(step);
-                Err(err)
-            }
-        }
-    }
-
-    /// Replays the entries of all the step's log ranges, newest-first across
-    /// every range, in one transaction. Reverse order is what keeps the
-    /// parent_id foreign key intact: a subtree is deleted children-first, so
-    /// its reversal inserts every parent before its children. Returns the
-    /// log range the replay wrote and the ids of the task rows it touched.
-    fn replay_step(&self, step: &UndoStep) -> Result<(i64, i64, Vec<i64>), Error> {
-        let seq_before = self.max_undolog_seq()?;
         let tx = self.begin_write()?;
-        let mut entries: Vec<(i64, String, String, i64)> = {
-            let mut stmt =
-                tx.prepare("SELECT seq, sql, tbl, rid FROM undolog WHERE seq BETWEEN ?1 AND ?2")?;
-            let mut entries = Vec::new();
-            for &(first_seq, last_seq) in &step.ranges {
-                let rows = stmt.query_map([first_seq, last_seq], |row| {
-                    Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
-                })?;
-                for row in rows {
-                    entries.push(row?);
-                }
-            }
-            entries
+        tx.execute(
+            "DELETE FROM undo_steps WHERE id > ?1 AND session = ?2 AND state = 'undone'",
+            rusqlite::params![scope.boundary, self.session],
+        )?;
+        let steps: Vec<(i64, bool)> = {
+            let mut stmt = tx.prepare(
+                "SELECT id, session = ?2 AND state = 'done' FROM undo_steps
+                 WHERE id > ?1 ORDER BY id",
+            )?;
+            stmt.query_map(rusqlite::params![scope.boundary, self.session], |row| {
+                Ok((row.get(0)?, row.get(1)?))
+            })?
+            .collect::<Result<_, _>>()?
         };
-        entries.sort_unstable_by_key(|&(seq, ..)| std::cmp::Reverse(seq));
-        let mut affected_task_ids: Vec<i64> = Vec::new();
-        for (_, sql, tbl, rid) in &entries {
-            tx.execute(sql, [])?;
-            if tbl == "tasks" && !affected_task_ids.contains(rid) {
-                affected_task_ids.push(*rid);
+        for run in steps.chunk_by(|a, b| a.1 == b.1) {
+            if run[0].1 {
+                let ids: Vec<i64> = run.iter().map(|&(id, _)| id).collect();
+                merge_steps(&tx, &ids, description)?;
             }
         }
         tx.commit()?;
-        let seq_after = self.max_undolog_seq()?;
-        Ok((seq_before + 1, seq_after, affected_task_ids))
+        Ok(())
+    }
+
+    /// Reverts the most recent step in the shared history, whoever made it.
+    /// Returns None when there is nothing to undo — inside an undo scope,
+    /// that includes every step older than the scope.
+    pub fn undo(&self) -> Result<Option<UndoOutcome>, Error> {
+        self.apply_history(Direction::Undo, Permission::Anyone)
+    }
+
+    /// Re-applies the most recently undone step, whoever undid it. Returns
+    /// None when there is nothing to redo.
+    pub fn redo(&self) -> Result<Option<UndoOutcome>, Error> {
+        self.apply_history(Direction::Redo, Permission::Anyone)
+    }
+
+    /// Like undo, but only when this handle made the most recent step;
+    /// otherwise fails with NotOwnStep and changes nothing. For agents,
+    /// which must not take back what someone else did.
+    pub fn undo_own(&self) -> Result<Option<UndoOutcome>, Error> {
+        self.apply_history(Direction::Undo, Permission::OwnOnly)
+    }
+
+    /// Like redo, but only when this handle undid the step; a step a person
+    /// undid stays undone.
+    pub fn redo_own(&self) -> Result<Option<UndoOutcome>, Error> {
+        self.apply_history(Direction::Redo, Permission::OwnOnly)
+    }
+
+    /// Picks the step, checks the caller may replay it, replays it and flips
+    /// its state, all in one write transaction so no other process can slip
+    /// a step in between.
+    fn apply_history(
+        &self,
+        direction: Direction,
+        permission: Permission,
+    ) -> Result<Option<UndoOutcome>, Error> {
+        let tx = self.begin_write()?;
+        let Some(step) = history_target(&tx, direction)? else {
+            return Ok(None);
+        };
+        let boundary = self.undo_scope.borrow().as_ref().map(|s| s.boundary);
+        if boundary.is_some_and(|boundary| step.id <= boundary) {
+            return Ok(None);
+        }
+        let owner = match direction {
+            Direction::Undo => Some(&step.session),
+            Direction::Redo => step.undone_by.as_ref(),
+        };
+        let own_only = boundary.is_some() || matches!(permission, Permission::OwnOnly);
+        if own_only && owner != Some(&self.session) {
+            return Err(Error::NotOwnStep { actor: step.actor });
+        }
+        let affected_task_ids = match replay(&tx, step.id) {
+            Ok(ids) => ids,
+            Err(ReplayError::Failed(err)) => return Err(err),
+            Err(ReplayError::Diverged) => {
+                // The step can never replay, and neither can the ones beyond
+                // it; dropping them in the same transaction keeps undo from
+                // getting stuck on it, in every process.
+                let sql = match direction {
+                    Direction::Undo => "DELETE FROM undo_steps WHERE state = 'done' AND id <= ?1",
+                    Direction::Redo => "DELETE FROM undo_steps WHERE state = 'undone' AND id >= ?1",
+                };
+                tx.execute(sql, [step.id])?;
+                tx.commit()?;
+                return Err(Error::HistoryDiverged { step_id: step.id });
+            }
+        };
+        match direction {
+            Direction::Undo => tx.execute(
+                "UPDATE undo_steps SET state = 'undone', undone_by = ?1 WHERE id = ?2",
+                rusqlite::params![self.session, step.id],
+            )?,
+            Direction::Redo => tx.execute(
+                "UPDATE undo_steps SET state = 'done', undone_by = NULL WHERE id = ?1",
+                [step.id],
+            )?,
+        };
+        set_undo_ctx(&tx, None)?;
+        tx.commit()?;
+        Ok(Some(UndoOutcome {
+            description: step.description,
+            affected_task_ids,
+            own: step.session == self.session,
+            actor: step.actor,
+        }))
     }
 
     /// Creates a task under `parent_id`. When `after` is given, the new task
@@ -1042,6 +1096,19 @@ fn query_all_tasks(conn: &Connection) -> Result<Vec<Task>, Error> {
     Ok(tasks)
 }
 
+/// A value no other open handle has. The process id separates processes;
+/// the time and a counter separate handles within one process. Random
+/// would do too, but needs no extra crate this way.
+fn new_session_id() -> String {
+    static OPENED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or_default();
+    let count = OPENED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    format!("{}-{nanos}-{count}", std::process::id())
+}
+
 /// The current time as stored in `created_at` / `updated_at`.
 fn now_timestamp() -> String {
     chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
@@ -1222,76 +1289,225 @@ fn task_from_row(row: &rusqlite::Row<'_>) -> Result<Task, rusqlite::Error> {
     })
 }
 
-/// Creates the session-scoped undo machinery: an `undolog` table collecting
-/// reverse SQL for every row change, filled by one INSERT/UPDATE/DELETE
-/// trigger per undoable table. All of it is TEMP, so the log is connection-
-/// local (concurrent app instances cannot see each other's history) and
-/// vanishes with the connection — no startup cleanup, no migration.
+/// Columns of each undoable table besides `id`, in table order. Both the
+/// triggers and the replay templates are built from these lists only.
+const TASK_COLUMNS: &[&str] = &[
+    "parent_id",
+    "display_order",
+    "status_id",
+    "title",
+    "due",
+    "note",
+    "created_at",
+    "updated_at",
+];
+const STATUS_COLUMNS: &[&str] = &[
+    "label",
+    "kind",
+    "color",
+    "key",
+    "display_order",
+    "is_default",
+];
+
+fn table_columns(table: &str) -> Option<&'static [&'static str]> {
+    match table {
+        "tasks" => Some(TASK_COLUMNS),
+        "statuses" => Some(STATUS_COLUMNS),
+        _ => None,
+    }
+}
+
+/// Creates this connection's recording machinery: TEMP triggers that file
+/// every row change under the step named in the TEMP `undo_ctx`.
 ///
-/// Seeding in the migration runs before this, so a fresh database starts
-/// with an empty log.
+/// TEMP rather than stored triggers, so that only stask 2.x writes through
+/// this connection get recorded, under this connection's session; hand-made
+/// SQL or another program's writes are never filed under someone's step.
+///
+/// While no step is set, a write is refused with `unlogged write`: a write
+/// path that forgot `with_action` fails loudly in tests instead of silently
+/// leaving history that no longer matches the data.
+///
+/// The triggers name `undo_log` unqualified (trigger bodies cannot qualify
+/// names), which resolves to the main table only because no TEMP table of
+/// that name exists. Never create one.
 fn create_undo_log(conn: &Connection) -> Result<(), Error> {
-    conn.execute_batch("CREATE TEMP TABLE undolog (seq INTEGER PRIMARY KEY, sql TEXT NOT NULL, tbl TEXT NOT NULL, rid INTEGER NOT NULL)")?;
-    // Both tables expose their rowid as `id`. Logging under the rowid lets
-    // the reverse INSERT restore it, so ids survive a delete/undo round
-    // trip and later log entries referring to the same row stay valid.
-    conn.execute_batch(&undo_triggers_sql(
-        "tasks",
-        "id",
-        &[
-            "parent_id",
-            "display_order",
-            "status_id",
-            "title",
-            "due",
-            "note",
-            "created_at",
-            "updated_at",
-        ],
-    ))?;
-    conn.execute_batch(&undo_triggers_sql(
-        "statuses",
-        "id",
-        &[
-            "label",
-            "kind",
-            "color",
-            "key",
-            "display_order",
-            "is_default",
-        ],
-    ))?;
+    conn.execute_batch(
+        "CREATE TEMP TABLE undo_ctx (step_id INTEGER);
+         INSERT INTO undo_ctx (step_id) VALUES (NULL);",
+    )?;
+    conn.execute_batch(&undo_triggers_sql("tasks", TASK_COLUMNS))?;
+    conn.execute_batch(&undo_triggers_sql("statuses", STATUS_COLUMNS))?;
     Ok(())
 }
 
-/// Builds the three TEMP triggers recording reverse SQL for one table.
-/// Column values are rendered with quote(), which escapes text and turns
-/// NULL into the literal NULL, so any row round-trips through the log.
-fn undo_triggers_sql(table: &str, key: &str, columns: &[&str]) -> String {
-    let insert_columns = columns.join(",");
-    let insert_values: String = columns
-        .iter()
-        .map(|c| format!("||','||quote(OLD.{c})"))
-        .collect();
-    let update_assignments = columns
-        .iter()
-        .map(|c| format!("{c}='||quote(OLD.{c})||'"))
+/// Builds the three TEMP triggers recording one table's row changes. The
+/// row before an update or delete is stored as a JSON object of all its
+/// columns, `id` included.
+fn undo_triggers_sql(table: &str, columns: &[&str]) -> String {
+    let old_row = std::iter::once("id")
+        .chain(columns.iter().copied())
+        .map(|c| format!("'{c}', OLD.{c}"))
         .collect::<Vec<_>>()
-        .join(",");
-    format!(
-        "CREATE TEMP TRIGGER undo_{table}_insert AFTER INSERT ON {table} BEGIN
-           INSERT INTO undolog (sql, tbl, rid)
-           VALUES ('DELETE FROM {table} WHERE {key}='||NEW.{key}, '{table}', NEW.{key});
-         END;
-         CREATE TEMP TRIGGER undo_{table}_update AFTER UPDATE ON {table} BEGIN
-           INSERT INTO undolog (sql, tbl, rid)
-           VALUES ('UPDATE {table} SET {update_assignments} WHERE {key}='||OLD.{key}, '{table}', OLD.{key});
-         END;
-         CREATE TEMP TRIGGER undo_{table}_delete AFTER DELETE ON {table} BEGIN
-           INSERT INTO undolog (sql, tbl, rid)
-           VALUES ('INSERT INTO {table}({key},{insert_columns}) VALUES('||OLD.{key}{insert_values}||')', '{table}', OLD.{key});
-         END;"
-    )
+        .join(", ");
+    let trigger = |event: &str, op: &str, rid: &str, row: &str| {
+        format!(
+            "CREATE TEMP TRIGGER undo_{table}_{op} AFTER {event} ON {table} BEGIN
+               SELECT RAISE(ABORT, 'unlogged write')
+                 WHERE (SELECT step_id FROM undo_ctx) IS NULL;
+               INSERT INTO undo_log (step_id, op, tbl, rid, row)
+                 VALUES ((SELECT step_id FROM undo_ctx), '{op}', '{table}', {rid}, {row});
+             END;"
+        )
+    };
+    let row = format!("json_object({old_row})");
+    [
+        trigger("INSERT", "insert", "NEW.id", "NULL"),
+        trigger("UPDATE", "update", "OLD.id", &row),
+        trigger("DELETE", "delete", "OLD.id", &row),
+    ]
+    .concat()
+}
+
+/// Sets (or clears) the step the triggers file row changes under.
+fn set_undo_ctx(conn: &Connection, step_id: Option<i64>) -> Result<(), Error> {
+    conn.execute("UPDATE undo_ctx SET step_id = ?1", [step_id])?;
+    Ok(())
+}
+
+/// The step undo (newest done) or redo (oldest undone) would replay. The
+/// history is linear, so ids always run: all done steps, then all undone.
+fn history_target(conn: &Connection, direction: Direction) -> Result<Option<HistoryStep>, Error> {
+    use rusqlite::OptionalExtension;
+    let sql = match direction {
+        Direction::Undo => {
+            "SELECT id, actor, session, description, undone_by FROM undo_steps
+             WHERE state = 'done' ORDER BY id DESC LIMIT 1"
+        }
+        Direction::Redo => {
+            "SELECT id, actor, session, description, undone_by FROM undo_steps
+             WHERE state = 'undone' ORDER BY id ASC LIMIT 1"
+        }
+    };
+    Ok(conn
+        .query_row(sql, [], |row| {
+            Ok(HistoryStep {
+                id: row.get(0)?,
+                actor: row.get(1)?,
+                session: row.get(2)?,
+                description: row.get(3)?,
+                undone_by: row.get(4)?,
+            })
+        })
+        .optional()?)
+}
+
+/// Reverses every row change of the step, newest first, and records the
+/// reversal under the same step, so replaying it again flips it back. Newest
+/// first keeps the parent_id foreign key intact: a subtree is deleted
+/// children-first, so its reversal inserts every parent before its children.
+///
+/// Every statement must hit exactly one row; anything else means the data
+/// no longer matches the history, and the replay is undone back to the
+/// savepoint. Returns the ids of the task rows it touched.
+fn replay(conn: &Connection, step_id: i64) -> Result<Vec<i64>, ReplayError> {
+    conn.execute_batch("SAVEPOINT replay")?;
+    match replay_entries(conn, step_id) {
+        Ok(ids) => {
+            conn.execute_batch("RELEASE replay")?;
+            Ok(ids)
+        }
+        Err(ReplayError::Diverged) => {
+            conn.execute_batch("ROLLBACK TO replay; RELEASE replay")?;
+            Err(ReplayError::Diverged)
+        }
+        Err(err) => Err(err),
+    }
+}
+
+fn replay_entries(conn: &Connection, step_id: i64) -> Result<Vec<i64>, ReplayError> {
+    let entries: Vec<(String, String, i64, Option<String>)> = {
+        let mut stmt = conn.prepare(
+            "SELECT op, tbl, rid, row FROM undo_log WHERE step_id = ?1 ORDER BY seq DESC",
+        )?;
+        stmt.query_map([step_id], |row| {
+            Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
+        })?
+        .collect::<Result<_, _>>()?
+    };
+    conn.execute("DELETE FROM undo_log WHERE step_id = ?1", [step_id])?;
+    set_undo_ctx(conn, Some(step_id)).map_err(ReplayError::Failed)?;
+    let mut affected_task_ids = Vec::new();
+    for (op, tbl, rid, row) in &entries {
+        let sql = reverse_sql(op, tbl).ok_or(ReplayError::Diverged)?;
+        let changed = match op.as_str() {
+            "insert" => conn.execute(&sql, [rid]),
+            _ => conn.execute(&sql, rusqlite::params![rid, row]),
+        };
+        match changed {
+            Ok(1) => {}
+            Ok(_) => return Err(ReplayError::Diverged),
+            Err(rusqlite::Error::SqliteFailure(failure, _))
+                if failure.code == rusqlite::ErrorCode::ConstraintViolation =>
+            {
+                return Err(ReplayError::Diverged);
+            }
+            Err(err) => return Err(err.into()),
+        }
+        if tbl == "tasks" && !affected_task_ids.contains(rid) {
+            affected_task_ids.push(*rid);
+        }
+    }
+    Ok(affected_task_ids)
+}
+
+/// The fixed SQL that reverses one logged change: `?1` is the row id and
+/// `?2` the JSON of the row before the change. Built only from the column
+/// lists above, never from stored text, so nothing in the database file can
+/// make undo run SQL of its choosing.
+fn reverse_sql(op: &str, table: &str) -> Option<String> {
+    let columns = table_columns(table)?;
+    let extract = |c: &&str| format!("json_extract(?2, '$.{c}')");
+    match op {
+        "insert" => Some(format!("DELETE FROM {table} WHERE id = ?1")),
+        "update" => {
+            let assignments = columns
+                .iter()
+                .map(|c| format!("{c} = {}", extract(c)))
+                .collect::<Vec<_>>()
+                .join(", ");
+            Some(format!("UPDATE {table} SET {assignments} WHERE id = ?1"))
+        }
+        "delete" => {
+            let names = columns.join(", ");
+            let values = columns.iter().map(extract).collect::<Vec<_>>().join(", ");
+            Some(format!(
+                "INSERT INTO {table} (id, {names}) VALUES (?1, {values})"
+            ))
+        }
+        _ => None,
+    }
+}
+
+/// Folds consecutive steps into the last of them: their log entries move
+/// over (seq order is kept, so replay order is too) and the rest go.
+fn merge_steps(conn: &Connection, ids: &[i64], description: &str) -> Result<(), Error> {
+    let Some((&target, rest)) = ids.split_last() else {
+        return Ok(());
+    };
+    for &id in rest {
+        conn.execute(
+            "UPDATE undo_log SET step_id = ?1 WHERE step_id = ?2",
+            [target, id],
+        )?;
+        conn.execute("DELETE FROM undo_steps WHERE id = ?1", [id])?;
+    }
+    conn.execute(
+        "UPDATE undo_steps SET description = ?1 WHERE id = ?2",
+        rusqlite::params![description, target],
+    )?;
+    Ok(())
 }
 
 /// Switches the database to WAL so that readers (the TUI, an MCP server)
@@ -1372,6 +1588,15 @@ fn run_migrations(conn: &Connection, version: i64) -> Result<(), Error> {
 mod tests {
     use super::*;
 
+    /// Runs a direct write inside an undo step of `db`, as every write
+    /// must be; for test set-ups no public method makes.
+    fn logged<T>(
+        db: &Db,
+        write: impl FnOnce(&Connection) -> rusqlite::Result<T>,
+    ) -> Result<T, Error> {
+        db.with_action(|tx| Ok((write(tx)?, "test write".to_string())))
+    }
+
     fn default_status(db: &Db) -> i64 {
         db.default_status_id().unwrap()
     }
@@ -1394,7 +1619,7 @@ mod tests {
     //       that references no status
     #[test]
     fn create_task_with_unknown_status_id_violates_fk() {
-        let db = Db::open_in_memory().unwrap();
+        let db = Db::open_in_memory("test").unwrap();
 
         let result = db.create_task(None, "t", None, 999);
 
@@ -1416,7 +1641,7 @@ mod tests {
     //       exists
     #[test]
     fn open_migrates_fresh_db_to_latest() {
-        let db = Db::open_in_memory().unwrap();
+        let db = Db::open_in_memory("test").unwrap();
 
         let version: i64 = db
             .conn
@@ -1507,7 +1732,7 @@ mod tests {
             (dump_rows(&conn, "statuses"), dump_rows(&conn, "tasks"))
         };
 
-        let db = Db::open(&path).unwrap();
+        let db = Db::open(&path, "test").unwrap();
 
         let version: i64 = db
             .conn
@@ -1536,7 +1761,7 @@ mod tests {
              INSERT INTO tasks (id, parent_id, display_order, status_id, title, note, created_at, updated_at)
                VALUES (1, NULL, 0, 1, 'a', '', '', ''), (2, NULL, 1, 1, 'b', '', '', '');",
         );
-        let db = Db::open(&path).unwrap();
+        let db = Db::open(&path, "test").unwrap();
 
         db.delete_subtree(2).unwrap();
         db.delete_status(9).unwrap();
@@ -1557,14 +1782,13 @@ mod tests {
     // Then: the insert succeeds and the row reads back with a NULL status
     #[test]
     fn v2_schema_accepts_tasks_without_status() {
-        let db = Db::open_in_memory().unwrap();
+        let db = Db::open_in_memory("test").unwrap();
 
-        db.conn
-            .execute(
+        logged(&db, |c| c.execute(
                 "INSERT INTO tasks (parent_id, display_order, status_id, title, created_at, updated_at)
                  VALUES (NULL, 0, NULL, 'category', '', '')",
                 [],
-            )
+            ))
             .unwrap();
 
         let status: Option<i64> = db
@@ -1583,7 +1807,7 @@ mod tests {
     //       three inserts fails
     #[test]
     fn v2_schema_has_checked_undo_history_tables() {
-        let db = Db::open_in_memory().unwrap();
+        let db = Db::open_in_memory("test").unwrap();
         let exists = |name: &str| -> bool {
             db.conn
                 .query_row(
@@ -1634,7 +1858,7 @@ mod tests {
                VALUES (1, NULL, 0, 999, 'orphan', '', '', '');",
         );
 
-        let err = Db::open(&path).map(|_| ()).unwrap_err();
+        let err = Db::open(&path, "test").map(|_| ()).unwrap_err();
 
         assert!(
             matches!(err, Error::MigrationFailed { violations: 1 }),
@@ -1669,7 +1893,7 @@ mod tests {
         );
         let before = std::fs::read(&path).unwrap();
 
-        let result = Db::open(&path);
+        let result = Db::open(&path, "test");
 
         assert!(
             matches!(result, Err(Error::UnsupportedSchema { .. })),
@@ -1690,6 +1914,20 @@ mod tests {
         assert_eq!(count_rows(&conn, "tasks"), 1);
     }
 
+    // Tests that every open handle gets its own session, which ownership
+    // checks rely on.
+    // Given: nothing
+    // When: two in-memory databases are opened with the same actor
+    // Then: their sessions differ and each keeps the given actor
+    #[test]
+    fn each_open_handle_has_its_own_session() {
+        let first = Db::open_in_memory("tui").unwrap();
+        let second = Db::open_in_memory("tui").unwrap();
+
+        assert_ne!(first.session, second.session);
+        assert_eq!(first.actor, "tui");
+    }
+
     // Tests that opening a file database switches it to WAL mode.
     // Given: a fresh file database path
     // When: Db::open is called, and the file is then inspected through a
@@ -1699,7 +1937,7 @@ mod tests {
     fn open_switches_file_database_to_wal() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("stask.db");
-        let _db = Db::open(&path).unwrap();
+        let _db = Db::open(&path, "test").unwrap();
 
         let conn = Connection::open(&path).unwrap();
         let mode: String = conn
@@ -1726,7 +1964,7 @@ mod tests {
     fn write_waits_for_other_connection_instead_of_failing_busy() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("stask.db");
-        let db = Db::open(&path).unwrap();
+        let db = Db::open(&path, "test").unwrap();
         let first = db
             .create_task(None, "first", None, default_status(&db))
             .unwrap();
@@ -1773,7 +2011,7 @@ mod tests {
     // Then: each undo outcome carries the expected description
     #[test]
     fn undo_descriptions_name_the_action_and_its_target() {
-        let db = Db::open_in_memory().unwrap();
+        let db = Db::open_in_memory("test").unwrap();
         let a = db
             .create_task(None, "a", None, default_status(&db))
             .unwrap();
@@ -1820,8 +2058,8 @@ mod tests {
     fn data_version_changes_only_on_other_connections_commits() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("stask.db");
-        let db = Db::open(&path).unwrap();
-        let other = Db::open(&path).unwrap();
+        let db = Db::open(&path, "test").unwrap();
+        let other = Db::open(&path, "test").unwrap();
         let initial = db.data_version().unwrap();
 
         db.create_task(None, "own", None, default_status(&db))
@@ -1844,7 +2082,7 @@ mod tests {
     //       list_statuses, list_all and default_status_id return
     #[test]
     fn load_all_matches_the_individual_queries() {
-        let db = Db::open_in_memory().unwrap();
+        let db = Db::open_in_memory("test").unwrap();
         db.set_default_status(non_default_status(&db)).unwrap();
         let parent = db
             .create_task(None, "parent", None, default_status(&db))
@@ -1879,7 +2117,7 @@ mod tests {
             .unwrap();
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o444)).unwrap();
 
-        let result = Db::open(&path).and_then(|db| db.list_all());
+        let result = Db::open(&path, "test").and_then(|db| db.list_all());
 
         let conn = Connection::open(&path).unwrap();
         let mode: String = conn
@@ -1926,7 +2164,7 @@ mod tests {
     // Then: it is 5000 milliseconds
     #[test]
     fn open_sets_a_five_second_busy_timeout() {
-        let db = Db::open_in_memory().unwrap();
+        let db = Db::open_in_memory("test").unwrap();
 
         let timeout: i64 = db
             .conn
@@ -1945,7 +2183,7 @@ mod tests {
     fn write_blocked_by_other_connection_is_busy() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("stask.db");
-        let db = Db::open(&path).unwrap();
+        let db = Db::open(&path, "test").unwrap();
         let task = db
             .create_task(None, "t", None, default_status(&db))
             .unwrap();
@@ -1965,7 +2203,7 @@ mod tests {
     // Then: the error is a sqlite error and is_busy() is false
     #[test]
     fn sqlite_failure_other_than_busy_is_not_busy() {
-        let db = Db::open_in_memory().unwrap();
+        let db = Db::open_in_memory("test").unwrap();
 
         let err = db.create_task(None, "t", None, 999).unwrap_err();
 
@@ -1984,7 +2222,7 @@ mod tests {
     fn busy_write_changes_nothing_and_can_be_retried() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("stask.db");
-        let db = Db::open(&path).unwrap();
+        let db = Db::open(&path, "test").unwrap();
         let task = db
             .create_task(None, "t", None, default_status(&db))
             .unwrap();
@@ -2021,7 +2259,7 @@ mod tests {
     fn busy_undo_keeps_the_step() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("stask.db");
-        let db = Db::open(&path).unwrap();
+        let db = Db::open(&path, "test").unwrap();
         let task = db
             .create_task(None, "t", None, default_status(&db))
             .unwrap();
@@ -2051,8 +2289,8 @@ mod tests {
     fn load_all_sees_other_connections_later_commits() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("stask.db");
-        let db = Db::open(&path).unwrap();
-        let other = Db::open(&path).unwrap();
+        let db = Db::open(&path, "test").unwrap();
+        let other = Db::open(&path, "test").unwrap();
         db.load_all().unwrap();
 
         let created = other
@@ -2077,7 +2315,7 @@ mod tests {
         let path = dir.path().join("stask.db");
         create_newer_db(&path, "");
 
-        let err = Db::open(&path).map(|_| ()).unwrap_err();
+        let err = Db::open(&path, "test").map(|_| ()).unwrap_err();
 
         let newer = SCHEMA_VERSION + 1;
         assert!(
@@ -2104,12 +2342,12 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("stask.db");
         {
-            let db = Db::open(&path).unwrap();
+            let db = Db::open(&path, "test").unwrap();
             db.create_task(None, "kept", None, default_status(&db))
                 .unwrap();
         }
 
-        let db = Db::open(&path).unwrap();
+        let db = Db::open(&path, "test").unwrap();
 
         let titles: Vec<String> = db
             .list_all()
@@ -2127,7 +2365,7 @@ mod tests {
     //       one is marked as the default
     #[test]
     fn open_seeds_statuses_with_single_default() {
-        let db = Db::open_in_memory().unwrap();
+        let db = Db::open_in_memory("test").unwrap();
 
         let total: i64 = db
             .conn
@@ -2154,14 +2392,15 @@ mod tests {
     //       (label/kind/color/key/is_default) populated from the table
     #[test]
     fn list_statuses_returns_all_in_display_order() {
-        let db = Db::open_in_memory().unwrap();
+        let db = Db::open_in_memory("test").unwrap();
         // Move the last seeded status ("Cancelled") to the front.
-        db.conn
-            .execute(
+        logged(&db, |c| {
+            c.execute(
                 "UPDATE statuses SET display_order = -1 WHERE label = 'Cancelled'",
                 [],
             )
-            .unwrap();
+        })
+        .unwrap();
 
         let statuses = db.list_statuses().unwrap();
 
@@ -2182,15 +2421,16 @@ mod tests {
     // Then: it returns the id of whichever row currently has is_default = 1
     #[test]
     fn default_status_id_follows_the_default_flag() {
-        let db = Db::open_in_memory().unwrap();
+        let db = Db::open_in_memory("test").unwrap();
         let statuses = db.list_statuses().unwrap();
         let seeded_default = statuses.iter().find(|s| s.is_default).unwrap().id;
         assert_eq!(db.default_status_id().unwrap(), seeded_default);
 
         let other = statuses.iter().find(|s| !s.is_default).unwrap().id;
-        db.conn
-            .execute("UPDATE statuses SET is_default = (id = ?1)", [other])
-            .unwrap();
+        logged(&db, |c| {
+            c.execute("UPDATE statuses SET is_default = (id = ?1)", [other])
+        })
+        .unwrap();
 
         assert_eq!(db.default_status_id().unwrap(), other);
     }
@@ -2201,15 +2441,21 @@ mod tests {
     // Then: the insert fails with a foreign key violation
     #[test]
     fn insert_with_missing_parent_violates_fk() {
-        let db = Db::open_in_memory().unwrap();
+        let db = Db::open_in_memory("test").unwrap();
 
-        let result = db.conn.execute(
+        let result = logged(&db, |c| {
+            c.execute(
             "INSERT INTO tasks (parent_id, display_order, title, status_id, created_at, updated_at)
              VALUES (999, 0, 't', 1, '', '')",
             [],
-        );
+        )
+        });
 
-        assert!(result.is_err(), "insert with missing parent should fail");
+        let err = format!("{:?}", result.unwrap_err());
+        assert!(
+            err.contains("FOREIGN KEY constraint failed"),
+            "insert with missing parent should fail on the foreign key, got {err}"
+        );
     }
 
     // Tests that root-level tasks are appended with sequential display orders.
@@ -2219,7 +2465,7 @@ mod tests {
     // Then: their display_order values are 0, 1, 2 in creation order
     #[test]
     fn create_task_appends_display_order_at_tail() {
-        let db = Db::open_in_memory().unwrap();
+        let db = Db::open_in_memory("test").unwrap();
 
         let a = db
             .create_task(None, "a", None, default_status(&db))
@@ -2243,7 +2489,7 @@ mod tests {
     //       c is shifted to 3, and the resulting order is a, b, new, c
     #[test]
     fn create_task_inserts_after_given_display_order() {
-        let db = Db::open_in_memory().unwrap();
+        let db = Db::open_in_memory("test").unwrap();
         db.create_task(None, "a", None, default_status(&db))
             .unwrap();
         let b = db
@@ -2270,7 +2516,7 @@ mod tests {
     // Then: r1's children become x, new, y while root orders are untouched
     #[test]
     fn create_task_insert_shifts_only_same_sibling_group() {
-        let db = Db::open_in_memory().unwrap();
+        let db = Db::open_in_memory("test").unwrap();
         let r1 = db
             .create_task(None, "r1", None, default_status(&db))
             .unwrap();
@@ -2310,7 +2556,7 @@ mod tests {
     //       UTC timestamps
     #[test]
     fn create_task_stores_given_status_and_defaults() {
-        let db = Db::open_in_memory().unwrap();
+        let db = Db::open_in_memory("test").unwrap();
         let ready = non_default_status(&db);
 
         let task = db.create_task(None, "t", None, ready).unwrap();
@@ -2345,17 +2591,18 @@ mod tests {
     //       and created_at keeps the old value
     #[test]
     fn rename_task_updates_title_and_updated_at() {
-        let db = Db::open_in_memory().unwrap();
+        let db = Db::open_in_memory("test").unwrap();
         let task = db
             .create_task(None, "old", None, default_status(&db))
             .unwrap();
         let past = "2000-01-01T00:00:00Z";
-        db.conn
-            .execute(
+        logged(&db, |c| {
+            c.execute(
                 "UPDATE tasks SET created_at = ?1, updated_at = ?1 WHERE id = ?2",
                 rusqlite::params![past, task.id],
             )
-            .unwrap();
+        })
+        .unwrap();
 
         db.rename_task(task.id, "new").unwrap();
 
@@ -2377,7 +2624,7 @@ mod tests {
     //       so callers holding a stale id notice immediately
     #[test]
     fn rename_task_with_unknown_id_fails() {
-        let db = Db::open_in_memory().unwrap();
+        let db = Db::open_in_memory("test").unwrap();
 
         let result = db.rename_task(999, "new");
 
@@ -2393,18 +2640,19 @@ mod tests {
     //       old value, and created_at keeps the old value
     #[test]
     fn set_status_updates_status_and_updated_at() {
-        let db = Db::open_in_memory().unwrap();
+        let db = Db::open_in_memory("test").unwrap();
         let doing = non_default_status(&db);
         let task = db
             .create_task(None, "t", None, default_status(&db))
             .unwrap();
         let past = "2000-01-01T00:00:00Z";
-        db.conn
-            .execute(
+        logged(&db, |c| {
+            c.execute(
                 "UPDATE tasks SET created_at = ?1, updated_at = ?1 WHERE id = ?2",
                 rusqlite::params![past, task.id],
             )
-            .unwrap();
+        })
+        .unwrap();
 
         db.set_status(task.id, doing).unwrap();
 
@@ -2426,7 +2674,7 @@ mod tests {
     //       so callers holding a stale id notice immediately
     #[test]
     fn set_status_with_unknown_id_fails() {
-        let db = Db::open_in_memory().unwrap();
+        let db = Db::open_in_memory("test").unwrap();
 
         let result = db.set_status(999, 1);
 
@@ -2442,17 +2690,18 @@ mod tests {
     //       value, and created_at keeps the old value
     #[test]
     fn set_due_stores_date_and_updates_updated_at() {
-        let db = Db::open_in_memory().unwrap();
+        let db = Db::open_in_memory("test").unwrap();
         let task = db
             .create_task(None, "t", None, default_status(&db))
             .unwrap();
         let past = "2000-01-01T00:00:00Z";
-        db.conn
-            .execute(
+        logged(&db, |c| {
+            c.execute(
                 "UPDATE tasks SET created_at = ?1, updated_at = ?1 WHERE id = ?2",
                 rusqlite::params![past, task.id],
             )
-            .unwrap();
+        })
+        .unwrap();
 
         db.set_due(task.id, Some("2026-09-15")).unwrap();
 
@@ -2473,7 +2722,7 @@ mod tests {
     // Then: the stored due is NULL again
     #[test]
     fn set_due_with_none_clears_the_date() {
-        let db = Db::open_in_memory().unwrap();
+        let db = Db::open_in_memory("test").unwrap();
         let task = db
             .create_task(None, "t", None, default_status(&db))
             .unwrap();
@@ -2493,7 +2742,7 @@ mod tests {
     //       dates correct)
     #[test]
     fn set_due_rejects_invalid_dates() {
-        let db = Db::open_in_memory().unwrap();
+        let db = Db::open_in_memory("test").unwrap();
         let task = db
             .create_task(None, "t", None, default_status(&db))
             .unwrap();
@@ -2515,7 +2764,7 @@ mod tests {
     //       so callers holding a stale id notice immediately
     #[test]
     fn set_due_with_unknown_id_fails() {
-        let db = Db::open_in_memory().unwrap();
+        let db = Db::open_in_memory("test").unwrap();
 
         let result = db.set_due(999, Some("2026-09-15"));
 
@@ -2529,18 +2778,19 @@ mod tests {
     //       the old value, and created_at keeps it
     #[test]
     fn set_note_replaces_note_and_updates_updated_at() {
-        let db = Db::open_in_memory().unwrap();
+        let db = Db::open_in_memory("test").unwrap();
         let task = db
             .create_task(None, "t", None, default_status(&db))
             .unwrap();
         db.set_note(task.id, "old entry\n").unwrap();
         let past = "2000-01-01T00:00:00Z";
-        db.conn
-            .execute(
+        logged(&db, |c| {
+            c.execute(
                 "UPDATE tasks SET created_at = ?1, updated_at = ?1 WHERE id = ?2",
                 rusqlite::params![past, task.id],
             )
-            .unwrap();
+        })
+        .unwrap();
 
         db.set_note(task.id, "# rewritten\n").unwrap();
 
@@ -2556,7 +2806,7 @@ mod tests {
     // Then: it fails with TaskNotFound instead of silently updating nothing
     #[test]
     fn set_note_with_unknown_id_fails() {
-        let db = Db::open_in_memory().unwrap();
+        let db = Db::open_in_memory("test").unwrap();
 
         let result = db.set_note(999, "text");
 
@@ -2570,7 +2820,7 @@ mod tests {
     //       empty note, and each outcome names the task
     #[test]
     fn undo_of_note_edits_restores_previous_text() {
-        let db = Db::open_in_memory().unwrap();
+        let db = Db::open_in_memory("test").unwrap();
         let task = db
             .create_task(None, "設計", None, default_status(&db))
             .unwrap();
@@ -2593,7 +2843,7 @@ mod tests {
     //       undo restores the original NULL
     #[test]
     fn undo_of_set_due_restores_previous_value() {
-        let db = Db::open_in_memory().unwrap();
+        let db = Db::open_in_memory("test").unwrap();
         let task = db
             .create_task(None, "設計", None, default_status(&db))
             .unwrap();
@@ -2617,7 +2867,7 @@ mod tests {
     //       so sibling groups come out contiguous and in display order
     #[test]
     fn list_all_returns_every_task() {
-        let db = Db::open_in_memory().unwrap();
+        let db = Db::open_in_memory("test").unwrap();
         let r1 = db
             .create_task(None, "r1", None, default_status(&db))
             .unwrap();
@@ -2642,7 +2892,7 @@ mod tests {
     // Then: it returns exactly [c, a, b] (display_order, no child tasks)
     #[test]
     fn list_children_returns_roots_in_display_order() {
-        let db = Db::open_in_memory().unwrap();
+        let db = Db::open_in_memory("test").unwrap();
         let a = db
             .create_task(None, "a", None, default_status(&db))
             .unwrap();
@@ -2655,12 +2905,13 @@ mod tests {
         db.create_task(Some(a.id), "child", None, default_status(&db))
             .unwrap();
         for (id, key) in [(c.id, 0), (a.id, 1), (b.id, 2)] {
-            db.conn
-                .execute(
+            logged(&db, |c| {
+                c.execute(
                     "UPDATE tasks SET display_order = ?1 WHERE id = ?2",
                     rusqlite::params![key, id],
                 )
-                .unwrap();
+            })
+            .unwrap();
         }
 
         let roots = db.list_children(None).unwrap();
@@ -2698,7 +2949,7 @@ mod tests {
     //       b's children keep their own display orders
     #[test]
     fn move_task_down_swaps_with_next_sibling() {
-        let db = Db::open_in_memory().unwrap();
+        let db = Db::open_in_memory("test").unwrap();
         let (a, b, ..) = structure_fixture(&db);
 
         db.move_task(a.id, TaskMove::Down).unwrap();
@@ -2716,7 +2967,7 @@ mod tests {
     // Then: the child order becomes y, x while the root group is untouched
     #[test]
     fn move_task_up_swaps_with_previous_sibling() {
-        let db = Db::open_in_memory().unwrap();
+        let db = Db::open_in_memory("test").unwrap();
         let (_, b, _, _, y, _) = structure_fixture(&db);
 
         db.move_task(y.id, TaskMove::Up).unwrap();
@@ -2732,7 +2983,7 @@ mod tests {
     // Then: both calls succeed as no-ops and the order is unchanged
     #[test]
     fn move_task_at_edges_is_noop() {
-        let db = Db::open_in_memory().unwrap();
+        let db = Db::open_in_memory("test").unwrap();
         let (a, _, c, ..) = structure_fixture(&db);
 
         db.move_task(a.id, TaskMove::Up).unwrap();
@@ -2749,7 +3000,7 @@ mod tests {
     // Then: the call is a no-op; y does not swap with anything outside b
     #[test]
     fn move_task_does_not_cross_sibling_groups() {
-        let db = Db::open_in_memory().unwrap();
+        let db = Db::open_in_memory("test").unwrap();
         let (_, b, _, _, y, _) = structure_fixture(&db);
 
         db.move_task(y.id, TaskMove::Down).unwrap();
@@ -2767,7 +3018,7 @@ mod tests {
     // Then: it fails with TaskNotFound
     #[test]
     fn move_unknown_task_fails() {
-        let db = Db::open_in_memory().unwrap();
+        let db = Db::open_in_memory("test").unwrap();
 
         let result = db.move_task(999, TaskMove::Down);
 
@@ -2796,7 +3047,7 @@ mod tests {
     //       unrelated roots are never counted
     #[test]
     fn count_subtree_includes_self_and_all_descendants() {
-        let db = Db::open_in_memory().unwrap();
+        let db = Db::open_in_memory("test").unwrap();
         let (a, b, _, x, ..) = structure_fixture(&db);
 
         assert_eq!(db.count_subtree(a.id).unwrap(), 1);
@@ -2810,7 +3061,7 @@ mod tests {
     // Then: it fails with TaskNotFound
     #[test]
     fn count_subtree_of_unknown_task_fails() {
-        let db = Db::open_in_memory().unwrap();
+        let db = Db::open_in_memory("test").unwrap();
 
         let result = db.count_subtree(999);
 
@@ -2834,7 +3085,7 @@ mod tests {
     //       the note
     #[test]
     fn snapshot_of_leaf_holds_one_node_with_title_and_note() {
-        let db = Db::open_in_memory().unwrap();
+        let db = Db::open_in_memory("test").unwrap();
         let task = db
             .create_task(None, "a", None, default_status(&db))
             .unwrap();
@@ -2854,7 +3105,7 @@ mod tests {
     //       is not included
     #[test]
     fn snapshot_keeps_preorder_sibling_order_and_parent_links() {
-        let db = Db::open_in_memory().unwrap();
+        let db = Db::open_in_memory("test").unwrap();
         let root = subtree_fixture(&db);
 
         let snapshot = db.snapshot_subtree(root).unwrap();
@@ -2876,7 +3127,7 @@ mod tests {
     // Then: it fails with TaskNotFound
     #[test]
     fn snapshot_of_unknown_task_fails() {
-        let db = Db::open_in_memory().unwrap();
+        let db = Db::open_in_memory("test").unwrap();
 
         let result = db.snapshot_subtree(999);
 
@@ -2889,7 +3140,7 @@ mod tests {
     // Then: the undo stack is exactly as long as before
     #[test]
     fn snapshot_records_no_undo_step() {
-        let db = Db::open_in_memory().unwrap();
+        let db = Db::open_in_memory("test").unwrap();
         let root = subtree_fixture(&db);
         let before = undo_descriptions(&db);
 
@@ -2915,7 +3166,7 @@ mod tests {
     //       orders stay dense
     #[test]
     fn paste_after_inserts_and_shifts_following_siblings() {
-        let db = Db::open_in_memory().unwrap();
+        let db = Db::open_in_memory("test").unwrap();
         let (a, _, _, x, ..) = structure_fixture(&db);
         let snapshot = db.snapshot_subtree(x.id).unwrap();
 
@@ -2933,7 +3184,7 @@ mod tests {
     // Then: the copy becomes b's last child
     #[test]
     fn paste_without_after_appends_as_last_child() {
-        let db = Db::open_in_memory().unwrap();
+        let db = Db::open_in_memory("test").unwrap();
         let (a, b, ..) = structure_fixture(&db);
         let snapshot = db.snapshot_subtree(a.id).unwrap();
 
@@ -2957,14 +3208,15 @@ mod tests {
     //       timestamps, and the copied sibling orders are dense (0, 1)
     #[test]
     fn paste_copies_content_and_resets_status_due_and_timestamps() {
-        let db = Db::open_in_memory().unwrap();
+        let db = Db::open_in_memory("test").unwrap();
         let root = subtree_fixture(&db);
         let leaf = subtree_tasks(&db, root)[2].id;
         db.set_note(leaf, "check twice").unwrap();
         let past = "2000-01-01T00:00:00Z";
-        db.conn
-            .execute("UPDATE tasks SET created_at = ?1, updated_at = ?1", [past])
-            .unwrap();
+        logged(&db, |c| {
+            c.execute("UPDATE tasks SET created_at = ?1, updated_at = ?1", [past])
+        })
+        .unwrap();
         let ready = non_default_status(&db);
         let snapshot = db.snapshot_subtree(root).unwrap();
 
@@ -2995,7 +3247,7 @@ mod tests {
     //       brings the whole copy back
     #[test]
     fn paste_is_one_undo_step_and_redo_recreates_it() {
-        let db = Db::open_in_memory().unwrap();
+        let db = Db::open_in_memory("test").unwrap();
         let root = subtree_fixture(&db);
         let snapshot = db.snapshot_subtree(root).unwrap();
         let tasks_before = db.list_all().unwrap();
@@ -3022,7 +3274,7 @@ mod tests {
     // Then: the full copy is created anyway
     #[test]
     fn paste_works_after_the_original_is_deleted() {
-        let db = Db::open_in_memory().unwrap();
+        let db = Db::open_in_memory("test").unwrap();
         let root = subtree_fixture(&db);
         let snapshot = db.snapshot_subtree(root).unwrap();
         db.delete_subtree(root).unwrap();
@@ -3042,7 +3294,7 @@ mod tests {
     //       node list and the insert loop never recurse)
     #[test]
     fn paste_survives_deep_hierarchy() {
-        let db = Db::open_in_memory().unwrap();
+        let db = Db::open_in_memory("test").unwrap();
         let (top, _) = deep_chain(&db, 3000);
         let snapshot = db.snapshot_subtree(top.id).unwrap();
 
@@ -3060,7 +3312,7 @@ mod tests {
     //       recorded
     #[test]
     fn paste_under_unknown_parent_fails_without_undo_step() {
-        let db = Db::open_in_memory().unwrap();
+        let db = Db::open_in_memory("test").unwrap();
         let (a, ..) = structure_fixture(&db);
         let snapshot = db.snapshot_subtree(a.id).unwrap();
         let steps_before = undo_descriptions(&db);
@@ -3079,7 +3331,7 @@ mod tests {
     //       a(0), b(1), and c keeps its subtree-free fields intact
     #[test]
     fn reparent_appends_at_tail_and_compacts_old_group() {
-        let db = Db::open_in_memory().unwrap();
+        let db = Db::open_in_memory("test").unwrap();
         let (_, b, c, ..) = structure_fixture(&db);
 
         db.reparent(c.id, Some(b.id), None).unwrap();
@@ -3099,7 +3351,7 @@ mod tests {
     //       compacts to b(0), c(1)
     #[test]
     fn reparent_inserts_after_given_order_and_shifts_new_group() {
-        let db = Db::open_in_memory().unwrap();
+        let db = Db::open_in_memory("test").unwrap();
         let (a, b, _, x, ..) = structure_fixture(&db);
 
         db.reparent(a.id, Some(b.id), Some(x.display_order))
@@ -3120,7 +3372,7 @@ mod tests {
     //       and b's remaining child compacts to y(0)
     #[test]
     fn reparent_to_root_level_lands_after_old_parent() {
-        let db = Db::open_in_memory().unwrap();
+        let db = Db::open_in_memory("test").unwrap();
         let (_, b, _, x, ..) = structure_fixture(&db);
 
         db.reparent(x.id, None, Some(b.display_order)).unwrap();
@@ -3140,7 +3392,7 @@ mod tests {
     // Then: it fails with CycleDetected and nothing changes
     #[test]
     fn reparent_under_itself_is_rejected() {
-        let db = Db::open_in_memory().unwrap();
+        let db = Db::open_in_memory("test").unwrap();
         let (_, b, ..) = structure_fixture(&db);
 
         let result = db.reparent(b.id, Some(b.id), None);
@@ -3158,7 +3410,7 @@ mod tests {
     // Then: it fails with CycleDetected and the tree is unchanged
     #[test]
     fn reparent_under_own_descendant_is_rejected() {
-        let db = Db::open_in_memory().unwrap();
+        let db = Db::open_in_memory("test").unwrap();
         let (_, b, _, x, _, leaf) = structure_fixture(&db);
 
         let result = db.reparent(b.id, Some(leaf.id), None);
@@ -3176,7 +3428,7 @@ mod tests {
     //       check walks with an explicit stack)
     #[test]
     fn reparent_cycle_check_survives_deep_hierarchy() {
-        let db = Db::open_in_memory().unwrap();
+        let db = Db::open_in_memory("test").unwrap();
         let (top, deepest) = deep_chain(&db, 3000);
 
         let result = db.reparent(top.id, Some(deepest.id), None);
@@ -3192,7 +3444,7 @@ mod tests {
     //       ancestry, so no cycle is reported
     #[test]
     fn reparent_deep_subtree_under_unrelated_task_succeeds() {
-        let db = Db::open_in_memory().unwrap();
+        let db = Db::open_in_memory("test").unwrap();
         let (top, _) = deep_chain(&db, 3000);
         let other = db
             .create_task(None, "other", None, default_status(&db))
@@ -3210,7 +3462,7 @@ mod tests {
     // Then: it fails with TaskNotFound
     #[test]
     fn reparent_unknown_task_fails() {
-        let db = Db::open_in_memory().unwrap();
+        let db = Db::open_in_memory("test").unwrap();
 
         let result = db.reparent(999, None, None);
 
@@ -3224,7 +3476,7 @@ mod tests {
     // Then: it comes last and no two roots share a display_order
     #[test]
     fn create_task_after_delete_still_lands_at_tail() {
-        let db = Db::open_in_memory().unwrap();
+        let db = Db::open_in_memory("test").unwrap();
         let (_, b, ..) = structure_fixture(&db);
         db.delete_subtree(b.id).unwrap();
 
@@ -3247,7 +3499,7 @@ mod tests {
     // Then: it comes last and no two roots share a display_order
     #[test]
     fn reparent_to_tail_after_delete_keeps_orders_unique() {
-        let db = Db::open_in_memory().unwrap();
+        let db = Db::open_in_memory("test").unwrap();
         let status = default_status(&db);
         let (_, b, ..) = structure_fixture(&db);
         db.delete_subtree(b.id).unwrap();
@@ -3273,7 +3525,7 @@ mod tests {
     //       untouched (a keeps 0, c keeps 2)
     #[test]
     fn delete_subtree_removes_three_levels_and_keeps_siblings() {
-        let db = Db::open_in_memory().unwrap();
+        let db = Db::open_in_memory("test").unwrap();
         let (a, b, c, ..) = structure_fixture(&db);
 
         let deleted = db.delete_subtree(b.id).unwrap();
@@ -3295,7 +3547,7 @@ mod tests {
     // Then: it reports 1 deleted task and its parent x survives
     #[test]
     fn delete_subtree_on_leaf_deletes_one() {
-        let db = Db::open_in_memory().unwrap();
+        let db = Db::open_in_memory("test").unwrap();
         let (_, _, _, x, _, leaf) = structure_fixture(&db);
 
         let deleted = db.delete_subtree(leaf.id).unwrap();
@@ -3310,7 +3562,7 @@ mod tests {
     // Then: it fails with TaskNotFound and nothing is deleted
     #[test]
     fn delete_subtree_of_unknown_task_fails() {
-        let db = Db::open_in_memory().unwrap();
+        let db = Db::open_in_memory("test").unwrap();
         structure_fixture(&db);
 
         let result = db.delete_subtree(999);
@@ -3327,7 +3579,7 @@ mod tests {
     //       and the deepest-first deletion use an explicit stack)
     #[test]
     fn delete_subtree_survives_deep_hierarchy() {
-        let db = Db::open_in_memory().unwrap();
+        let db = Db::open_in_memory("test").unwrap();
         let (top, _) = deep_chain(&db, 3000);
 
         let deleted = db.delete_subtree(top.id).unwrap();
@@ -3353,7 +3605,7 @@ mod tests {
     //       and list_statuses shows it as the last of now 6 rows
     #[test]
     fn create_status_appends_at_tail() {
-        let db = Db::open_in_memory().unwrap();
+        let db = Db::open_in_memory("test").unwrap();
 
         let created = db
             .create_status("レビュー待ち", StatusKind::Open, "magenta", 'w')
@@ -3377,7 +3629,7 @@ mod tests {
     //       display_order (orders must stay unique for reordering to work)
     #[test]
     fn create_status_after_delete_still_lands_at_tail() {
-        let db = Db::open_in_memory().unwrap();
+        let db = Db::open_in_memory("test").unwrap();
         db.delete_status(deletable_status(&db).id).unwrap();
 
         let created = db
@@ -3397,7 +3649,7 @@ mod tests {
     // Then: the reloaded status carries all four new values
     #[test]
     fn update_status_fields_persist() {
-        let db = Db::open_in_memory().unwrap();
+        let db = Db::open_in_memory("test").unwrap();
         let id = deletable_status(&db).id;
 
         db.update_status_label(id, "renamed").unwrap();
@@ -3424,7 +3676,7 @@ mod tests {
     //       updating nothing
     #[test]
     fn update_status_with_unknown_id_fails() {
-        let db = Db::open_in_memory().unwrap();
+        let db = Db::open_in_memory("test").unwrap();
 
         let results = [
             db.update_status_label(999, "x"),
@@ -3445,7 +3697,7 @@ mod tests {
     // Then: it returns 2, 1 and 0 respectively
     #[test]
     fn count_tasks_with_status_counts_only_that_status() {
-        let db = Db::open_in_memory().unwrap();
+        let db = Db::open_in_memory("test").unwrap();
         let default = default_status(&db);
         let other = deletable_status(&db).id;
         let unused = db
@@ -3470,7 +3722,7 @@ mod tests {
     // Then: the row is gone and the other 4 seeded rows remain
     #[test]
     fn delete_status_removes_unused_non_default_row() {
-        let db = Db::open_in_memory().unwrap();
+        let db = Db::open_in_memory("test").unwrap();
         let victim = deletable_status(&db);
 
         db.delete_status(victim.id).unwrap();
@@ -3487,7 +3739,7 @@ mod tests {
     //       row survives
     #[test]
     fn delete_status_in_use_is_rejected_with_count() {
-        let db = Db::open_in_memory().unwrap();
+        let db = Db::open_in_memory("test").unwrap();
         let status = deletable_status(&db);
         db.create_task(None, "a", None, status.id).unwrap();
         db.create_task(None, "b", None, status.id).unwrap();
@@ -3504,7 +3756,7 @@ mod tests {
     // Then: it fails with CannotDeleteDefaultStatus and the row survives
     #[test]
     fn delete_default_status_is_rejected() {
-        let db = Db::open_in_memory().unwrap();
+        let db = Db::open_in_memory("test").unwrap();
         let default = default_status(&db);
 
         let result = db.delete_status(default);
@@ -3521,7 +3773,7 @@ mod tests {
     //       default) and the row survives
     #[test]
     fn delete_last_status_is_rejected() {
-        let db = Db::open_in_memory().unwrap();
+        let db = Db::open_in_memory("test").unwrap();
         for status in db.list_statuses().unwrap() {
             if !status.is_default {
                 db.delete_status(status.id).unwrap();
@@ -3542,7 +3794,7 @@ mod tests {
     // Then: it fails with StatusNotFound
     #[test]
     fn delete_unknown_status_fails() {
-        let db = Db::open_in_memory().unwrap();
+        let db = Db::open_in_memory("test").unwrap();
 
         let result = db.delete_status(999);
 
@@ -3555,7 +3807,7 @@ mod tests {
     // Then: it swaps places with the second; everything else stays put
     #[test]
     fn move_status_down_swaps_with_next() {
-        let db = Db::open_in_memory().unwrap();
+        let db = Db::open_in_memory("test").unwrap();
         let first = db.list_statuses().unwrap()[0].id;
 
         db.move_status(first, StatusMove::Down).unwrap();
@@ -3575,7 +3827,7 @@ mod tests {
     // Then: it swaps places with the one before it
     #[test]
     fn move_status_up_swaps_with_previous() {
-        let db = Db::open_in_memory().unwrap();
+        let db = Db::open_in_memory("test").unwrap();
         let last = db.list_statuses().unwrap().last().unwrap().id;
 
         db.move_status(last, StatusMove::Up).unwrap();
@@ -3595,7 +3847,7 @@ mod tests {
     // Then: both calls succeed as no-ops and the order is unchanged
     #[test]
     fn move_status_at_edges_is_noop() {
-        let db = Db::open_in_memory().unwrap();
+        let db = Db::open_in_memory("test").unwrap();
         let statuses = db.list_statuses().unwrap();
 
         db.move_status(statuses[0].id, StatusMove::Up).unwrap();
@@ -3613,7 +3865,7 @@ mod tests {
     // Then: it fails with StatusNotFound
     #[test]
     fn move_unknown_status_fails() {
-        let db = Db::open_in_memory().unwrap();
+        let db = Db::open_in_memory("test").unwrap();
 
         let result = db.move_status(999, StatusMove::Down);
 
@@ -3628,7 +3880,7 @@ mod tests {
     //       flag, and default_status_id agrees
     #[test]
     fn set_default_status_moves_flag_and_keeps_single_default() {
-        let db = Db::open_in_memory().unwrap();
+        let db = Db::open_in_memory("test").unwrap();
         let new_default = deletable_status(&db).id;
 
         db.set_default_status(new_default).unwrap();
@@ -3650,7 +3902,7 @@ mod tests {
     //       carries the flag (the flag is never dropped without a successor)
     #[test]
     fn set_default_status_with_unknown_id_keeps_old_default() {
-        let db = Db::open_in_memory().unwrap();
+        let db = Db::open_in_memory("test").unwrap();
         let old_default = default_status(&db);
 
         let result = db.set_default_status(999);
@@ -3659,143 +3911,547 @@ mod tests {
         assert_eq!(db.default_status_id().unwrap(), old_default);
     }
 
-    /// Undo-log entries recorded after `from_seq`, oldest first.
-    fn undolog_after(db: &Db, from_seq: i64) -> Vec<(String, String, i64)> {
+    /// The shared undo_log entries of every step, oldest first.
+    fn logged_entries(db: &Db) -> Vec<(String, String, i64, Option<String>)> {
         db.conn
-            .prepare("SELECT sql, tbl, rid FROM undolog WHERE seq > ?1 ORDER BY seq")
+            .prepare("SELECT op, tbl, rid, row FROM undo_log ORDER BY seq")
             .unwrap()
-            .query_map([from_seq], |row| {
-                Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+            .query_map([], |row| {
+                Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
             })
             .unwrap()
             .collect::<Result<Vec<_>, _>>()
             .unwrap()
     }
 
-    fn max_undolog_seq(db: &Db) -> i64 {
+    /// Runs `sql` directly, filed under a fresh step of this handle, the
+    /// way with_action would; for tests that need a row change no public
+    /// method makes.
+    fn logged_write(db: &Db, sql: &str) {
+        db.with_action(|tx| {
+            tx.execute_batch(sql)?;
+            Ok(((), "raw write".to_string()))
+        })
+        .unwrap();
+    }
+
+    /// Two handles on one file database, as the TUI and an MCP server
+    /// would hold them.
+    fn two_handles() -> (tempfile::TempDir, Db, Db) {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("stask.db");
+        let tui = Db::open(&path, "tui").unwrap();
+        let mcp = Db::open(&path, "mcp:test").unwrap();
+        (dir, tui, mcp)
+    }
+
+    fn task_by_id(db: &Db, id: i64) -> Option<Task> {
+        db.list_all().unwrap().into_iter().find(|t| t.id == id)
+    }
+
+    // Tests that an action changing nothing leaves no trace anywhere: no
+    // step, and no commit another process would reload for.
+    // Given: two handles on one file, and a single root task
+    // When: the first handle moves the task up, which is a no-op
+    // Then: the history is unchanged and the other handle's data_version
+    //       did not move
+    #[test]
+    fn noop_action_is_invisible_to_other_processes() {
+        let (_dir, tui, mcp) = two_handles();
+        let task = tui
+            .create_task(None, "only", None, default_status(&tui))
+            .unwrap();
+        let history = history_rows(&tui);
+        let version = mcp.data_version().unwrap();
+
+        tui.move_task(task.id, TaskMove::Up).unwrap();
+
+        assert_eq!(history_rows(&tui), history);
+        assert_eq!(mcp.data_version().unwrap(), version);
+    }
+
+    // Tests the history cap: past HISTORY_LIMIT steps, the oldest go.
+    // Given: an in-memory database
+    // When: HISTORY_LIMIT + 1 tasks are created, one step each
+    // Then: exactly HISTORY_LIMIT steps remain and the first create is the
+    //       one that was dropped
+    #[test]
+    fn history_keeps_only_the_newest_steps() {
+        let db = Db::open_in_memory("test").unwrap();
+        let status = default_status(&db);
+
+        for n in 0..=HISTORY_LIMIT {
+            db.create_task(None, &format!("t{n}"), None, status)
+                .unwrap();
+        }
+
+        let descriptions = undo_descriptions(&db);
+        assert_eq!(descriptions.len() as i64, HISTORY_LIMIT);
+        assert_eq!(descriptions[0], "create \"t1\"");
+    }
+
+    // Tests R3 case 1: undo never writes back columns someone else changed
+    // after the step, because it always takes back the newest step first.
+    // Given: the TUI renamed a task, then the MCP handle set its due date
+    // When: the TUI undoes once
+    // Then: the due date (the newest step) is removed and the rename stays;
+    //       a second undo then restores the title
+    #[test]
+    fn undo_does_not_clobber_a_later_change_by_another_process() {
+        let (_dir, tui, mcp) = two_handles();
+        let task = tui
+            .create_task(None, "old", None, default_status(&tui))
+            .unwrap();
+        tui.rename_task(task.id, "new").unwrap();
+        mcp.set_due(task.id, Some("2026-12-31")).unwrap();
+
+        tui.undo().unwrap().expect("undo the due date");
+        let after_first = task_by_id(&tui, task.id).unwrap();
+        tui.undo().unwrap().expect("undo the rename");
+        let after_second = task_by_id(&tui, task.id).unwrap();
+
+        assert_eq!((after_first.title.as_str(), after_first.due), ("new", None));
+        assert_eq!(after_second.title, "old");
+    }
+
+    // Tests R3 case 2: undoing a delete never collides with a task another
+    // process created meanwhile.
+    // Given: the TUI created and deleted task "a" (the highest id), then the
+    //        MCP handle created task "b"
+    // When: the TUI undoes twice
+    // Then: "b" got a fresh id, the first undo removes "b", and the second
+    //       brings "a" back under its old id
+    #[test]
+    fn undo_of_a_delete_does_not_collide_with_a_new_task() {
+        let (_dir, tui, mcp) = two_handles();
+        let a = tui
+            .create_task(None, "a", None, default_status(&tui))
+            .unwrap();
+        tui.delete_subtree(a.id).unwrap();
+        let b = mcp
+            .create_task(None, "b", None, default_status(&mcp))
+            .unwrap();
+
+        tui.undo().unwrap().expect("undo the create of b");
+        tui.undo().unwrap().expect("undo the delete of a");
+
+        assert_ne!(b.id, a.id);
+        assert!(task_by_id(&tui, b.id).is_none());
+        assert_eq!(task_by_id(&tui, a.id).unwrap().title, "a");
+    }
+
+    // Tests R3 case 3: every undo reported as done really changes the data.
+    // Given: the TUI created a task and the MCP handle deleted it
+    // When: the TUI undoes twice
+    // Then: the first undo brings the task back (undoing the delete), and
+    //       the second removes it again (undoing the create)
+    #[test]
+    fn every_reported_undo_changes_the_data() {
+        let (_dir, tui, mcp) = two_handles();
+        let task = tui
+            .create_task(None, "t", None, default_status(&tui))
+            .unwrap();
+        mcp.delete_subtree(task.id).unwrap();
+
+        tui.undo().unwrap().expect("undo the delete");
+        let after_first = task_by_id(&tui, task.id);
+        tui.undo().unwrap().expect("undo the create");
+        let after_second = task_by_id(&tui, task.id);
+
+        assert!(after_first.is_some());
+        assert!(after_second.is_none());
+    }
+
+    // Tests that the history survives a restart.
+    // Given: a file database where a task was renamed, then closed
+    // When: it is reopened and undo is called
+    // Then: the rename is undone
+    #[test]
+    fn history_survives_reopening_the_database() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("stask.db");
+        {
+            let db = Db::open(&path, "tui").unwrap();
+            let task = db
+                .create_task(None, "old", None, default_status(&db))
+                .unwrap();
+            db.rename_task(task.id, "new").unwrap();
+        }
+        let db = Db::open(&path, "tui").unwrap();
+
+        let outcome = db.undo().unwrap().expect("the rename is still there");
+
+        assert_eq!(outcome.description, "rename \"old\" → \"new\"");
+        assert_eq!(db.list_all().unwrap()[0].title, "old");
+    }
+
+    // Tests how an undo of someone else's step is reported.
+    // Given: the MCP handle created a task, then the TUI created one
+    // When: the TUI undoes twice
+    // Then: the first outcome is the TUI's own step (own = true), and the
+    //       second names the MCP actor with own = false
+    #[test]
+    fn undo_outcome_names_the_actor_and_ownership() {
+        let (_dir, tui, mcp) = two_handles();
+        mcp.create_task(None, "from mcp", None, default_status(&mcp))
+            .unwrap();
+        tui.create_task(None, "from tui", None, default_status(&tui))
+            .unwrap();
+
+        let first = tui.undo().unwrap().unwrap();
+        let second = tui.undo().unwrap().unwrap();
+
+        assert_eq!((first.actor.as_str(), first.own), ("tui", true));
+        assert_eq!((second.actor.as_str(), second.own), ("mcp:test", false));
+    }
+
+    // Tests that undo stops safely when the data no longer matches the
+    // history, and clears that history so undo is not stuck on it.
+    // Given: tasks "a" and "b" created through the Db, then "b" deleted by
+    //        a plain connection that records nothing
+    // When: undo is called twice
+    // Then: the first fails with HistoryDiverged and leaves the tasks as
+    //       they were ("a" only) with no done step left; the second returns
+    //       None instead of failing again
+    #[test]
+    fn undo_after_an_unrecorded_write_reports_divergence_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("stask.db");
+        let db = Db::open(&path, "test").unwrap();
+        let status = default_status(&db);
+        let a = db.create_task(None, "a", None, status).unwrap();
+        let b = db.create_task(None, "b", None, status).unwrap();
+        Connection::open(&path)
+            .unwrap()
+            .execute("DELETE FROM tasks WHERE id = ?1", [b.id])
+            .unwrap();
+
+        let first = db.undo();
+        let tasks = db.list_all().unwrap();
+        let second = db.undo();
+
+        assert!(
+            matches!(first, Err(Error::HistoryDiverged { .. })),
+            "got {first:?}"
+        );
+        assert_eq!(tasks.iter().map(|t| t.id).collect::<Vec<_>>(), [a.id]);
+        assert!(undo_descriptions(&db).is_empty());
+        assert_eq!(second.unwrap(), None);
+    }
+
+    // Tests divergence on redo: a restored id that is already taken.
+    // Given: a created task whose create was undone, and a plain connection
+    //        that then inserted another row under the same id
+    // When: redo is called twice
+    // Then: the first fails with HistoryDiverged and keeps the outside row,
+    //       and the second returns None
+    #[test]
+    fn redo_into_a_taken_id_reports_divergence_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("stask.db");
+        let db = Db::open(&path, "test").unwrap();
+        let task = db
+            .create_task(None, "t", None, default_status(&db))
+            .unwrap();
+        db.undo().unwrap().expect("undo the create");
+        Connection::open(&path)
+            .unwrap()
+            .execute(
+                "INSERT INTO tasks (id, display_order, title, status_id, created_at, updated_at)
+                 VALUES (?1, 0, 'outside', 1, '', '')",
+                [task.id],
+            )
+            .unwrap();
+
+        let first = db.redo();
+        let title = task_by_id(&db, task.id).unwrap().title;
+        let second = db.redo();
+
+        assert!(
+            matches!(first, Err(Error::HistoryDiverged { .. })),
+            "got {first:?}"
+        );
+        assert_eq!(title, "outside");
+        assert_eq!(second.unwrap(), None);
+    }
+
+    // Tests that an agent cannot take back someone else's step.
+    // Given: the MCP handle created a task, then the TUI renamed it
+    // When: the MCP handle calls undo_own
+    // Then: it fails with NotOwnStep naming the TUI, and the rename stays
+    #[test]
+    fn undo_own_refuses_another_sessions_step() {
+        let (_dir, tui, mcp) = two_handles();
+        let task = mcp
+            .create_task(None, "old", None, default_status(&mcp))
+            .unwrap();
+        tui.rename_task(task.id, "new").unwrap();
+
+        let result = mcp.undo_own();
+
+        assert!(
+            matches!(&result, Err(Error::NotOwnStep { actor }) if actor == "tui"),
+            "got {result:?}"
+        );
+        assert_eq!(task_by_id(&tui, task.id).unwrap().title, "new");
+    }
+
+    // Tests that an agent cannot redo a step a person undid.
+    // Given: the MCP handle created a task and the TUI undid that create
+    // When: the MCP handle calls redo_own
+    // Then: it fails with NotOwnStep and the task stays removed
+    #[test]
+    fn redo_own_refuses_a_step_someone_else_undid() {
+        let (_dir, tui, mcp) = two_handles();
+        let task = mcp
+            .create_task(None, "t", None, default_status(&mcp))
+            .unwrap();
+        tui.undo()
+            .unwrap()
+            .expect("the TUI undoes the agent's create");
+
+        let result = mcp.redo_own();
+
+        assert!(
+            matches!(result, Err(Error::NotOwnStep { .. })),
+            "got {result:?}"
+        );
+        assert!(task_by_id(&tui, task.id).is_none());
+    }
+
+    // Tests that an agent can undo and redo its own step.
+    // Given: the MCP handle created a task
+    // When: it calls undo_own and then redo_own
+    // Then: the undo removes the task, the redo brings it back, and both
+    //       outcomes are its own
+    #[test]
+    fn undo_own_and_redo_own_work_on_own_steps() {
+        let (_dir, _tui, mcp) = two_handles();
+        let task = mcp
+            .create_task(None, "t", None, default_status(&mcp))
+            .unwrap();
+
+        let undone = mcp.undo_own().unwrap().unwrap();
+        let gone = task_by_id(&mcp, task.id).is_none();
+        let redone = mcp.redo_own().unwrap().unwrap();
+
+        assert!(gone);
+        assert!(undone.own && redone.own);
+        assert!(task_by_id(&mcp, task.id).is_some());
+    }
+
+    // Tests a scope that another process writes into: its step must stay
+    // separately undoable, so the scope's own steps merge per unbroken run.
+    // Inside the scope, undo refuses the other process's newer step.
+    // Given: the TUI opened a scope and edited a status label, then the MCP
+    //        handle created a task
+    // When: the TUI tries to undo inside the scope, then edits two more
+    //       status fields, and the scope ends
+    // Then: the in-scope undo fails with NotOwnStep, and the history ends
+    //       with three steps: "edit statuses", the MCP create, and one
+    //       "edit statuses" holding both later edits
+    #[test]
+    fn scope_keeps_another_processes_step_separate() {
+        let (_dir, tui, mcp) = two_handles();
+        let first = deletable_status(&tui).id;
+        let second = non_default_status(&tui);
+        tui.begin_undo_scope().unwrap();
+        tui.update_status_label(first, "one").unwrap();
+        mcp.create_task(None, "from mcp", None, default_status(&mcp))
+            .unwrap();
+        let refused = tui.undo();
+        tui.update_status_label(second, "two").unwrap();
+        tui.update_status_color(second, "red").unwrap();
+
+        tui.end_undo_scope("edit statuses").unwrap();
+
+        assert!(
+            matches!(refused, Err(Error::NotOwnStep { .. })),
+            "got {refused:?}"
+        );
+        let history = undo_descriptions(&tui);
+        assert_eq!(
+            history[history.len() - 3..],
+            ["edit statuses", "create \"from mcp\"", "edit statuses"]
+        );
+    }
+
+    // Tests that a write outside any undo step is refused, so a write path
+    // that skips the history fails loudly instead of desynchronising it.
+    // Given: a database with one task, written through its connection with
+    //        no step set
+    // When: the task's title is updated directly
+    // Then: the update fails with "unlogged write" and the title is kept
+    #[test]
+    fn write_without_an_undo_step_is_refused() {
+        let db = Db::open_in_memory("test").unwrap();
+        let task = db
+            .create_task(None, "kept", None, default_status(&db))
+            .unwrap();
+
+        let result = db
+            .conn
+            .execute("UPDATE tasks SET title = 'lost' WHERE id = ?1", [task.id]);
+
+        let err = result.unwrap_err().to_string();
+        assert!(err.contains("unlogged write"), "got {err}");
+        assert_eq!(db.list_all().unwrap()[0].title, "kept");
+    }
+
+    // Tests what one update records: the operation and the whole row as it
+    // was, as JSON whose NULLs, integers and text read back unchanged.
+    // Given: a status (integer is_default 0) and a task with due NULL and a
+    //        title "old"
+    // When: both rows are updated inside one step
+    // Then: undo_log gains an 'update' entry per row whose JSON holds the
+    //       old values with their SQL types
+    #[test]
+    fn update_logs_the_previous_row_as_json() {
+        let db = Db::open_in_memory("test").unwrap();
+        let task = db
+            .create_task(None, "old", None, default_status(&db))
+            .unwrap();
+        let status = non_default_status(&db);
+        let before = logged_entries(&db).len();
+
+        logged_write(
+            &db,
+            &format!(
+                "UPDATE tasks SET title = 'new', due = '2026-01-01' WHERE id = {};
+                 UPDATE statuses SET is_default = is_default WHERE id = {status};",
+                task.id
+            ),
+        );
+
+        let entries = &logged_entries(&db)[before..];
+        assert_eq!(entries.len(), 2);
+        assert_eq!(
+            (entries[0].0.as_str(), entries[0].1.as_str()),
+            ("update", "tasks")
+        );
+        assert_eq!(entries[0].2, task.id);
+        let field = |json: &str, path: &str| -> rusqlite::types::Value {
+            db.conn
+                .query_row("SELECT json_extract(?1, ?2)", [json, path], |row| {
+                    row.get(0)
+                })
+                .unwrap()
+        };
+        let task_row = entries[0].3.as_deref().unwrap();
+        assert_eq!(
+            field(task_row, "$.title"),
+            rusqlite::types::Value::Text("old".into())
+        );
+        assert_eq!(field(task_row, "$.due"), rusqlite::types::Value::Null);
+        assert_eq!(
+            field(task_row, "$.id"),
+            rusqlite::types::Value::Integer(task.id)
+        );
+        assert_eq!(
+            (entries[1].0.as_str(), entries[1].1.as_str()),
+            ("update", "statuses")
+        );
+        let status_row = entries[1].3.as_deref().unwrap();
+        assert_eq!(
+            field(status_row, "$.is_default"),
+            rusqlite::types::Value::Integer(0)
+        );
+    }
+
+    // Tests the known limit of JSON logging: a BLOB value cannot be logged,
+    // so a row holding one cannot be changed. Only outside edits of the
+    // file can put a BLOB there.
+    // Given: a file database whose task note was set to a BLOB by a plain
+    //        connection without the triggers
+    // When: the task is renamed through the Db
+    // Then: the rename fails and the title is unchanged
+    #[test]
+    fn row_holding_a_blob_cannot_be_changed() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("stask.db");
+        let db = Db::open(&path, "test").unwrap();
+        let task = db
+            .create_task(None, "t", None, default_status(&db))
+            .unwrap();
+        Connection::open(&path)
+            .unwrap()
+            .execute("UPDATE tasks SET note = x'00ff' WHERE id = ?1", [task.id])
+            .unwrap();
+
+        let result = db.rename_task(task.id, "renamed");
+
+        assert!(result.is_err());
+        let title: String = db
+            .conn
+            .query_row("SELECT title FROM tasks", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(title, "t");
+    }
+
+    // Tests that undoing restores every column exactly, for each kind of
+    // change on both tables — including NULLs and text that looks like
+    // SQL or JSON.
+    // Given: a status and a task chain with a due date, a NULL due, and
+    //        titles containing quotes and JSON-like text
+    // When: an insert, an update and a delete are each made and undone, on
+    //       tasks and on statuses
+    // Then: after each undo both tables equal their state before the change
+    #[test]
+    fn undo_restores_rows_exactly_for_every_change_kind() {
+        let db = Db::open_in_memory("test").unwrap();
+        let status = default_status(&db);
+        let parent = db
+            .create_task(None, "it's \"quoted\" {\"a\":1}", None, status)
+            .unwrap();
+        let child = db
+            .create_task(Some(parent.id), "child", None, status)
+            .unwrap();
+        db.set_due(child.id, Some("2026-09-30")).unwrap();
+        let custom = db
+            .create_status("x'y", StatusKind::Open, "red", 'z')
+            .unwrap();
+        let state = |db: &Db| (db.list_all().unwrap(), db.list_statuses().unwrap());
+        let changes: [&dyn Fn(&Db); 6] = [
+            &|db| {
+                db.create_task(Some(parent.id), "new", None, status)
+                    .unwrap();
+            },
+            &|db| db.rename_task(child.id, "renamed").unwrap(),
+            &|db| {
+                db.delete_subtree(parent.id).unwrap();
+            },
+            &|db| {
+                db.create_status("s", StatusKind::Done, "blue", 'q')
+                    .unwrap();
+            },
+            &|db| db.update_status_color(custom.id, "green").unwrap(),
+            &|db| db.delete_status(custom.id).unwrap(),
+        ];
+
+        for (index, change) in changes.iter().enumerate() {
+            let before = state(&db);
+            change(&db);
+            db.undo().unwrap().expect("the change was recorded");
+            assert_eq!(state(&db), before, "change #{index}");
+        }
+    }
+
+    /// Descriptions of the done steps in the shared history, oldest first.
+    fn undo_descriptions(db: &Db) -> Vec<String> {
         db.conn
-            .query_row("SELECT COALESCE(MAX(seq), 0) FROM undolog", [], |row| {
-                row.get(0)
-            })
+            .prepare("SELECT description FROM undo_steps WHERE state = 'done' ORDER BY id")
+            .unwrap()
+            .query_map([], |row| row.get(0))
+            .unwrap()
+            .collect::<Result<_, _>>()
             .unwrap()
     }
 
-    // Tests that every kind of task change is recorded as reverse SQL.
-    // Given: a fresh database with the undo-log position noted
-    // When: a task row is inserted, updated and deleted through raw SQL
-    // Then: the log gains one entry per change — a DELETE undoing the
-    //       insert, an UPDATE restoring the old values, and an INSERT
-    //       undoing the delete — each tagged with tbl='tasks' and the row id
-    #[test]
-    fn undolog_records_reverse_sql_for_tasks() {
-        let db = Db::open_in_memory().unwrap();
-        let status = default_status(&db);
-        let before = max_undolog_seq(&db);
-
-        db.conn
-            .execute(
-                "INSERT INTO tasks (parent_id, display_order, status_id, title, created_at, updated_at)
-                 VALUES (NULL, 0, ?1, 'old', 't0', 't0')",
-                [status],
-            )
-            .unwrap();
-        let id = db.conn.last_insert_rowid();
-        db.conn
-            .execute("UPDATE tasks SET title = 'new' WHERE id = ?1", [id])
-            .unwrap();
-        db.conn
-            .execute("DELETE FROM tasks WHERE id = ?1", [id])
-            .unwrap();
-
-        let entries = undolog_after(&db, before);
-        assert_eq!(entries.len(), 3);
-        for (_, tbl, rid) in &entries {
-            assert_eq!(tbl, "tasks");
-            assert_eq!(*rid, id);
-        }
-        assert_eq!(entries[0].0, format!("DELETE FROM tasks WHERE id={id}"));
-        assert!(entries[1].0.starts_with("UPDATE tasks SET "));
-        assert!(entries[1].0.contains("title='old'"));
-        assert!(entries[1].0.ends_with(&format!(" WHERE id={id}")));
-        assert!(entries[2].0.starts_with("INSERT INTO tasks("));
-    }
-
-    // Tests that status changes are recorded as reverse SQL.
-    // Given: a fresh database with the undo-log position noted
-    // When: a status row is inserted, updated and deleted through raw SQL
-    // Then: the log gains a reverse entry per change, tagged with
-    //       tbl='statuses' and the row id
-    #[test]
-    fn undolog_records_reverse_sql_for_statuses() {
-        let db = Db::open_in_memory().unwrap();
-        let before = max_undolog_seq(&db);
-
-        db.conn
-            .execute(
-                "INSERT INTO statuses (label, kind, color, key, display_order, is_default)
-                 VALUES ('w', 'open', 'red', 'w', 9, 0)",
-                [],
-            )
-            .unwrap();
-        let id = db.conn.last_insert_rowid();
-        db.conn
-            .execute("UPDATE statuses SET color = 'blue' WHERE id = ?1", [id])
-            .unwrap();
-        db.conn
-            .execute("DELETE FROM statuses WHERE id = ?1", [id])
-            .unwrap();
-
-        let entries = undolog_after(&db, before);
-        assert_eq!(entries.len(), 3);
-        for (_, tbl, rid) in &entries {
-            assert_eq!(tbl, "statuses");
-            assert_eq!(*rid, id);
-        }
-        assert_eq!(entries[0].0, format!("DELETE FROM statuses WHERE id={id}"));
-        assert!(entries[1].0.contains("color='red'"));
-        assert!(entries[2].0.starts_with("INSERT INTO statuses("));
-    }
-
-    // Tests that the logged reverse SQL restores deleted rows exactly,
-    // including NULLs and text needing quote escaping.
-    // Given: two deleted tasks — one with due = NULL and a title containing
-    //        a single quote, one with a due date
-    // When: the logged reverse INSERT statements are executed oldest-last
-    //       (parents were deleted last, so they are restored first)
-    // Then: the restored rows equal the originals column for column
-    #[test]
-    fn undolog_reverse_insert_round_trips_rows() {
-        let db = Db::open_in_memory().unwrap();
-        let status = default_status(&db);
-        let a = db.create_task(None, "it's quoted", None, status).unwrap();
-        let b = db
-            .create_task(Some(a.id), "with due", None, status)
-            .unwrap();
-        db.conn
-            .execute("UPDATE tasks SET due = '2026-09-30' WHERE id = ?1", [b.id])
-            .unwrap();
-        let original_tasks = db.list_all().unwrap();
-        let before = max_undolog_seq(&db);
-
-        db.conn
-            .execute("DELETE FROM tasks WHERE id = ?1", [b.id])
-            .unwrap();
-        db.conn
-            .execute("DELETE FROM tasks WHERE id = ?1", [a.id])
-            .unwrap();
-        for (sql, ..) in undolog_after(&db, before).iter().rev() {
-            db.conn.execute(sql, []).unwrap();
-        }
-
-        assert_eq!(db.list_all().unwrap(), original_tasks);
-    }
-
-    fn undo_descriptions(db: &Db) -> Vec<String> {
-        db.undo_stack
-            .borrow()
-            .iter()
-            .map(|step| step.description.clone())
-            .collect()
+    fn history_rows(db: &Db) -> (i64, i64) {
+        (
+            count_rows(&db.conn, "undo_steps"),
+            count_rows(&db.conn, "undo_log"),
+        )
     }
 
     // Tests that each mutating call becomes one undo step with a
@@ -3806,7 +4462,7 @@ mod tests {
     //       operation and the task title involved
     #[test]
     fn mutations_push_described_undo_steps() {
-        let db = Db::open_in_memory().unwrap();
+        let db = Db::open_in_memory("test").unwrap();
         let task = db
             .create_task(None, "設計", None, default_status(&db))
             .unwrap();
@@ -3833,7 +4489,7 @@ mod tests {
     //       parameters or comments
     #[test]
     fn undo_restores_titles_containing_sql_syntax() {
-        let db = Db::open_in_memory().unwrap();
+        let db = Db::open_in_memory("test").unwrap();
         let tricky = "it's ?1 -- 100%";
         let task = db
             .create_task(None, tricky, None, default_status(&db))
@@ -3852,36 +4508,34 @@ mod tests {
     //       which reads as a broken undo
     #[test]
     fn noop_action_pushes_no_undo_step() {
-        let db = Db::open_in_memory().unwrap();
+        let db = Db::open_in_memory("test").unwrap();
         let task = db
             .create_task(None, "only", None, default_status(&db))
             .unwrap();
-        let depth_before = db.undo_stack.borrow().len();
+        let before = history_rows(&db);
 
         db.move_task(task.id, TaskMove::Up).unwrap();
 
-        assert_eq!(db.undo_stack.borrow().len(), depth_before);
+        assert_eq!(history_rows(&db), before);
     }
 
     // Tests that a failed action leaves no trace in the history.
     // Given: a task chain a > b (re-parenting a under b is a cycle)
     // When: the reparent fails with CycleDetected
-    // Then: no undo step is pushed and no orphaned log entries remain
-    //       referenced (the transaction rollback discards them)
+    // Then: no undo step and no log entry is left behind (the transaction
+    //       rollback discards them)
     #[test]
     fn failed_action_pushes_no_undo_step() {
-        let db = Db::open_in_memory().unwrap();
+        let db = Db::open_in_memory("test").unwrap();
         let status = default_status(&db);
         let a = db.create_task(None, "a", None, status).unwrap();
         let b = db.create_task(Some(a.id), "b", None, status).unwrap();
-        let depth_before = db.undo_stack.borrow().len();
-        let seq_before = max_undolog_seq(&db);
+        let before = history_rows(&db);
 
         let result = db.reparent(a.id, Some(b.id), None);
 
         assert!(matches!(result, Err(Error::CycleDetected { .. })));
-        assert_eq!(db.undo_stack.borrow().len(), depth_before);
-        assert_eq!(max_undolog_seq(&db), seq_before);
+        assert_eq!(history_rows(&db), before);
     }
 
     // Tests that status edits are undoable actions too.
@@ -3891,7 +4545,7 @@ mod tests {
     //       the labels involved
     #[test]
     fn status_mutations_push_described_undo_steps() {
-        let db = Db::open_in_memory().unwrap();
+        let db = Db::open_in_memory("test").unwrap();
         let created = db
             .create_status("review", StatusKind::Open, "magenta", 'w')
             .unwrap();
@@ -3920,9 +4574,7 @@ mod tests {
         db.create_task(Some(x.id), "leaf", None, status).unwrap();
         // A gap in the middle sibling group: orders become x(0), z(2).
         db.delete_subtree(y.id).unwrap();
-        db.conn
-            .execute("UPDATE tasks SET due = '2026-10-01' WHERE id = ?1", [z.id])
-            .unwrap();
+        db.set_due(z.id, Some("2026-10-01")).unwrap();
         root.id
     }
 
@@ -3936,7 +4588,7 @@ mod tests {
     //       pre-delete snapshot exactly
     #[test]
     fn undo_of_subtree_delete_restores_all_rows_exactly() {
-        let db = Db::open_in_memory().unwrap();
+        let db = Db::open_in_memory("test").unwrap();
         let root_id = subtree_fixture(&db);
         let tasks_before = db.list_all().unwrap();
 
@@ -3955,7 +4607,7 @@ mod tests {
     //       id (the UI uses this to notice nothing is left to select)
     #[test]
     fn undo_of_create_removes_the_task() {
-        let db = Db::open_in_memory().unwrap();
+        let db = Db::open_in_memory("test").unwrap();
         let task = db
             .create_task(None, "t", None, default_status(&db))
             .unwrap();
@@ -3975,7 +4627,7 @@ mod tests {
     //       the original action's description
     #[test]
     fn undo_redo_undo_round_trips() {
-        let db = Db::open_in_memory().unwrap();
+        let db = Db::open_in_memory("test").unwrap();
         let root_id = subtree_fixture(&db);
         let tasks_before = db.list_all().unwrap();
         db.delete_subtree(root_id).unwrap();
@@ -3997,7 +4649,7 @@ mod tests {
     // Then: redo returns None — the undone rename is no longer reachable
     #[test]
     fn new_edit_after_undo_discards_redo() {
-        let db = Db::open_in_memory().unwrap();
+        let db = Db::open_in_memory("test").unwrap();
         let task = db
             .create_task(None, "a", None, default_status(&db))
             .unwrap();
@@ -4017,7 +4669,7 @@ mod tests {
     //       label, kind, color, key, order) and no task ids are reported
     #[test]
     fn undo_of_status_delete_restores_the_row() {
-        let db = Db::open_in_memory().unwrap();
+        let db = Db::open_in_memory("test").unwrap();
         let statuses_before = db.list_statuses().unwrap();
         let victim = deletable_status(&db);
 
@@ -4039,7 +4691,7 @@ mod tests {
     //       flagged (the blanket flag update is replayed row by row)
     #[test]
     fn undo_of_set_default_keeps_exactly_one_default() {
-        let db = Db::open_in_memory().unwrap();
+        let db = Db::open_in_memory("test").unwrap();
         let old_default = default_status(&db);
         db.set_default_status(deletable_status(&db).id).unwrap();
 
@@ -4063,7 +4715,7 @@ mod tests {
     // Then: both return None and change nothing
     #[test]
     fn undo_and_redo_on_empty_stacks_return_none() {
-        let db = Db::open_in_memory().unwrap();
+        let db = Db::open_in_memory("test").unwrap();
 
         assert!(db.undo().unwrap().is_none());
         assert!(db.redo().unwrap().is_none());
@@ -4078,7 +4730,7 @@ mod tests {
     //       and its outcome carries the scope's description
     #[test]
     fn scope_folds_surviving_edits_into_one_outer_step() {
-        let db = Db::open_in_memory().unwrap();
+        let db = Db::open_in_memory("test").unwrap();
         let statuses_before = db.list_statuses().unwrap();
         let victim = deletable_status(&db).id;
 
@@ -4100,7 +4752,7 @@ mod tests {
     //       reverts both again (multi-range replay is symmetric)
     #[test]
     fn outer_redo_reapplies_the_whole_scope_session() {
-        let db = Db::open_in_memory().unwrap();
+        let db = Db::open_in_memory("test").unwrap();
         let statuses_before = db.list_statuses().unwrap();
         let victim = deletable_status(&db).id;
         db.begin_undo_scope().unwrap();
@@ -4125,7 +4777,7 @@ mod tests {
     //       None, and the pre-scope rename stays applied
     #[test]
     fn scoped_undo_stops_at_the_scope_boundary() {
-        let db = Db::open_in_memory().unwrap();
+        let db = Db::open_in_memory("test").unwrap();
         let task = db
             .create_task(None, "old", None, default_status(&db))
             .unwrap();
@@ -4155,7 +4807,7 @@ mod tests {
     //       name the original edit
     #[test]
     fn scoped_undo_then_redo_is_symmetric() {
-        let db = Db::open_in_memory().unwrap();
+        let db = Db::open_in_memory("test").unwrap();
         let victim = deletable_status(&db);
         db.begin_undo_scope().unwrap();
         db.update_status_label(victim.id, "renamed").unwrap();
@@ -4184,15 +4836,16 @@ mod tests {
         assert_eq!(redone.description, expected);
     }
 
-    // Tests that a scope whose edits were all undone vanishes entirely.
-    // Given: an outer rename undone before the scope (so the redo stack is
-    //        non-empty), then a scope whose only edit gets undone inside
+    // Tests a scope whose edits were all undone (U2: the outer redo is not
+    // brought back, since the edit inside already ended that redo branch).
+    // Given: an outer rename undone before the scope, then a scope whose
+    //        only edit gets undone inside it
     // When: the scope ends
-    // Then: nothing is pushed onto the undo stack and the stashed outer
-    //       redo comes back: redo reapplies the pre-scope rename
+    // Then: the scope leaves no step behind, the outer redo is gone, and
+    //       undo reaches the step before the scope
     #[test]
-    fn empty_scope_result_restores_the_stashed_redo() {
-        let db = Db::open_in_memory().unwrap();
+    fn scope_with_every_edit_undone_leaves_no_step_and_no_outer_redo() {
+        let db = Db::open_in_memory("test").unwrap();
         let task = db
             .create_task(None, "old", None, default_status(&db))
             .unwrap();
@@ -4205,9 +4858,11 @@ mod tests {
         db.undo().unwrap().expect("undo the in-scope edit");
         db.end_undo_scope("edit statuses").unwrap();
 
-        let redone = db.redo().unwrap().expect("outer redo must be restored");
-        assert_eq!(redone.description, "rename \"old\" → \"new\"");
-        assert_eq!(db.list_all().unwrap()[0].title, "new");
+        assert_eq!(db.redo().unwrap(), None);
+        assert_eq!(
+            db.undo().unwrap().map(|o| o.description),
+            Some("create \"old\"".to_string())
+        );
     }
 
     // Tests a scope in which nothing was edited at all.
@@ -4217,7 +4872,7 @@ mod tests {
     // Then: it reverts the pre-scope creation, not an empty scope step
     #[test]
     fn scope_without_edits_pushes_nothing() {
-        let db = Db::open_in_memory().unwrap();
+        let db = Db::open_in_memory("test").unwrap();
         db.create_task(None, "t", None, default_status(&db))
             .unwrap();
 
@@ -4238,7 +4893,7 @@ mod tests {
     //       outer redo branch is gone, and in-scope counters do not leak out
     #[test]
     fn redo_after_closing_a_scope_with_edits_is_empty() {
-        let db = Db::open_in_memory().unwrap();
+        let db = Db::open_in_memory("test").unwrap();
         let task = db
             .create_task(None, "old", None, default_status(&db))
             .unwrap();
@@ -4262,7 +4917,7 @@ mod tests {
     //       still functional (its end succeeds)
     #[test]
     fn begin_undo_scope_twice_is_an_error() {
-        let db = Db::open_in_memory().unwrap();
+        let db = Db::open_in_memory("test").unwrap();
         db.begin_undo_scope().unwrap();
 
         let result = db.begin_undo_scope();
@@ -4277,7 +4932,7 @@ mod tests {
     // Then: it fails with UndoScopeNotActive
     #[test]
     fn end_undo_scope_without_begin_is_an_error() {
-        let db = Db::open_in_memory().unwrap();
+        let db = Db::open_in_memory("test").unwrap();
 
         let result = db.end_undo_scope("edit statuses");
 
@@ -4291,7 +4946,7 @@ mod tests {
     // Then: all 3000 tasks are back and redo removes them again
     #[test]
     fn undo_of_deep_subtree_delete_respects_foreign_keys() {
-        let db = Db::open_in_memory().unwrap();
+        let db = Db::open_in_memory("test").unwrap();
         let (top, _) = deep_chain(&db, 3000);
         db.delete_subtree(top.id).unwrap();
 
@@ -4340,7 +4995,7 @@ mod tests {
     // Then: exactly the title match and the note match come back
     #[test]
     fn search_matches_japanese_word_in_title_or_note() {
-        let db = Db::open_in_memory().unwrap();
+        let db = Db::open_in_memory("test").unwrap();
         let status = default_status(&db);
         db.create_task(None, "API 設計", None, status).unwrap();
         let noted = db.create_task(None, "auth", None, status).unwrap();
@@ -4359,7 +5014,7 @@ mod tests {
     //       characters; % and _ do not act as wildcards
     #[test]
     fn search_treats_like_wildcards_literally() {
-        let db = Db::open_in_memory().unwrap();
+        let db = Db::open_in_memory("test").unwrap();
         let status = default_status(&db);
         db.create_task(None, "off 50%", None, status).unwrap();
         db.create_task(None, "off 50x", None, status).unwrap();
@@ -4376,7 +5031,7 @@ mod tests {
     // Then: only the task with the literal backslash matches
     #[test]
     fn search_treats_escape_character_literally() {
-        let db = Db::open_in_memory().unwrap();
+        let db = Db::open_in_memory("test").unwrap();
         let status = default_status(&db);
         db.create_task(None, "path C:\\dir", None, status).unwrap();
         db.create_task(None, "path C:dir", None, status).unwrap();
@@ -4391,7 +5046,7 @@ mod tests {
     //       returns both
     #[test]
     fn search_open_filter_hides_finished_tasks() {
-        let db = Db::open_in_memory().unwrap();
+        let db = Db::open_in_memory("test").unwrap();
         db.create_task(None, "open task", None, default_status(&db))
             .unwrap();
         db.create_task(None, "done task", None, done_status(&db))
@@ -4416,7 +5071,7 @@ mod tests {
     // Then: only the task on that exact status comes back
     #[test]
     fn search_status_filter_matches_exactly_that_status() {
-        let db = Db::open_in_memory().unwrap();
+        let db = Db::open_in_memory("test").unwrap();
         let ready = non_default_status(&db);
         db.create_task(None, "default", None, default_status(&db))
             .unwrap();
@@ -4441,7 +5096,7 @@ mod tests {
     //       comes back
     #[test]
     fn search_overdue_filter_keeps_only_open_past_due_tasks() {
-        let db = Db::open_in_memory().unwrap();
+        let db = Db::open_in_memory("test").unwrap();
         let status = default_status(&db);
         let overdue = db.create_task(None, "overdue", None, status).unwrap();
         db.set_due(overdue.id, Some("2026-09-12")).unwrap();
@@ -4472,7 +5127,7 @@ mod tests {
     // Then: dated tasks come first in ascending order, undated ones last
     #[test]
     fn search_due_sort_is_ascending_with_nulls_last() {
-        let db = Db::open_in_memory().unwrap();
+        let db = Db::open_in_memory("test").unwrap();
         let status = default_status(&db);
         let late = db.create_task(None, "late", None, status).unwrap();
         db.set_due(late.id, Some("2026-12-01")).unwrap();
@@ -4498,7 +5153,7 @@ mod tests {
     // Then: both orders are newest-first of their respective timestamp
     #[test]
     fn search_updated_and_created_sorts_are_newest_first() {
-        let db = Db::open_in_memory().unwrap();
+        let db = Db::open_in_memory("test").unwrap();
         let status = default_status(&db);
         for (title, created, updated) in [
             ("a", "2026-01-01T00:00:00Z", "2026-03-01T00:00:00Z"),
@@ -4506,12 +5161,13 @@ mod tests {
             ("c", "2026-03-01T00:00:00Z", "2026-02-01T00:00:00Z"),
         ] {
             let task = db.create_task(None, title, None, status).unwrap();
-            db.conn
-                .execute(
+            logged(&db, |c| {
+                c.execute(
                     "UPDATE tasks SET created_at = ?1, updated_at = ?2 WHERE id = ?3",
                     rusqlite::params![created, updated, task.id],
                 )
-                .unwrap();
+            })
+            .unwrap();
         }
 
         let by_updated = search_titles(
@@ -4539,7 +5195,7 @@ mod tests {
     // Then: they come back in ascending title order
     #[test]
     fn search_title_sort_is_ascending() {
-        let db = Db::open_in_memory().unwrap();
+        let db = Db::open_in_memory("test").unwrap();
         let status = default_status(&db);
         for title in ["banana", "apple", "cherry"] {
             db.create_task(None, title, None, status).unwrap();
@@ -4564,7 +5220,7 @@ mod tests {
     //       followed by its children in display order
     #[test]
     fn search_tree_order_flattens_depth_first_by_display_order() {
-        let db = Db::open_in_memory().unwrap();
+        let db = Db::open_in_memory("test").unwrap();
         let status = default_status(&db);
         let b = db.create_task(None, "B", None, status).unwrap();
         let a = db.create_task(None, "A", None, status).unwrap();
@@ -4587,7 +5243,7 @@ mod tests {
     // Then: only the open report tasks come back, earliest due first
     #[test]
     fn search_combines_text_filter_and_sort() {
-        let db = Db::open_in_memory().unwrap();
+        let db = Db::open_in_memory("test").unwrap();
         let status = default_status(&db);
         let x = db.create_task(None, "x report", None, status).unwrap();
         db.set_due(x.id, Some("2026-10-01")).unwrap();

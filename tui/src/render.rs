@@ -190,7 +190,7 @@ mod tests {
     use ratatui::style::{Color, Style};
 
     fn seeded_statuses() -> Vec<Status> {
-        Db::open_in_memory().unwrap().list_statuses().unwrap()
+        Db::open_in_memory("test").unwrap().list_statuses().unwrap()
     }
 
     /// A fixed "today" for the due-date tests, so they never depend on the

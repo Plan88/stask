@@ -72,6 +72,16 @@ pub enum Error {
     /// rows have to be fixed by hand (see `PRAGMA foreign_key_check`).
     #[error("cannot migrate the database: {violations} row(s) reference missing tasks or statuses")]
     MigrationFailed { violations: i64 },
+    /// Undo or redo found the data no longer matching the history (a write
+    /// that was not recorded, e.g. by hand or by stask 1.x). Nothing was
+    /// replayed; the history that can no longer replay was cleared, so the
+    /// next undo works again.
+    #[error("undo history no longer matches the data; the affected history was cleared")]
+    HistoryDiverged { step_id: i64 },
+    /// `undo_own` / `redo_own` (or any undo inside an undo scope) found that
+    /// the step belongs to someone else. Nothing changed.
+    #[error("the latest step was made by {actor}, not by this session")]
+    NotOwnStep { actor: String },
     /// Undo scopes do not nest. Opening a second one would silently make the
     /// matching end fold edits from the wrong boundary, so it fails loudly
     /// at the call that broke the pairing.
