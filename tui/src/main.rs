@@ -324,6 +324,89 @@ impl App {
         Ok(())
     }
 
+    /// Re-reads everything after another process (or a failed write)
+    /// changed the database under the view. The cursor stays on its task,
+    /// and the open mode survives unless the task it works on is gone.
+    fn reload_external(&mut self, db: &Db) -> Result<(), engine::Error> {
+        let selected = self.selected_task_id();
+        // One consistent read, so tasks never refer to statuses this view
+        // does not have yet.
+        let snapshot = db.load_all()?;
+        self.statuses = snapshot.statuses;
+        self.tasks = snapshot.tasks;
+        self.default_status_id = snapshot.default_status_id;
+        self.rebuild_rows();
+        if let Some(id) = selected {
+            self.select_task(id);
+        }
+        let target = match &self.mode {
+            Mode::Input {
+                action: InputAction::Rename(id) | InputAction::SetDue(id),
+                ..
+            }
+            | Mode::StatusSelect { task_id: id }
+            | Mode::ConfirmDelete { task_id: id, .. } => Some(*id),
+            _ => None,
+        };
+        if let Some(id) = target
+            && !self.tasks.iter().any(|task| task.id == id)
+        {
+            self.mode = Mode::Tree;
+            self.status_line = Some("the task was deleted by another process".to_string());
+            return Ok(());
+        }
+        match &mut self.mode {
+            // The prompt must name what `y` would really delete now.
+            Mode::ConfirmDelete { task_id, count } => *count = db.count_subtree(*task_id)?,
+            Mode::StatusManage(state) => state.clamp_row(self.statuses.len()),
+            Mode::Query(_) => {
+                let Mode::Query(mut state) = std::mem::replace(&mut self.mode, Mode::Tree) else {
+                    unreachable!("mode was just matched as Query");
+                };
+                let searched = self.run_search(db, &mut state);
+                self.mode = Mode::Query(state);
+                searched?;
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    /// Saves a note edited in the external editor. The editor can stay open
+    /// for minutes, so the task may have been deleted meanwhile; the text is
+    /// then kept in a file under `keep_dir` rather than lost.
+    fn store_edited_note(
+        &mut self,
+        db: &Db,
+        task_id: i64,
+        text: &str,
+        keep_dir: &std::path::Path,
+    ) -> Result<(), engine::Error> {
+        match db.set_note(task_id, text) {
+            Ok(()) => {
+                self.reload(db)?;
+                self.select_task(task_id);
+                self.status_line = Some("note updated (u to undo)".to_string());
+                Ok(())
+            }
+            Err(engine::Error::TaskNotFound(_)) => {
+                let path = keep_dir.join(format!("stask-note-{task_id}.txt"));
+                self.reload_external(db)?;
+                self.status_line = Some(match std::fs::write(&path, text) {
+                    Ok(()) => format!(
+                        "the task was deleted meanwhile; your note was saved to {}",
+                        path.display()
+                    ),
+                    Err(err) => format!(
+                        "the task was deleted meanwhile, and saving your note failed: {err}"
+                    ),
+                });
+                Ok(())
+            }
+            Err(err) => Err(err),
+        }
+    }
+
     /// Moves the cursor to the visible row showing `task_id`, if any.
     fn select_task(&mut self, task_id: i64) {
         if let Some(index) = self
@@ -333,6 +416,33 @@ impl App {
         {
             self.selected = index;
         }
+    }
+
+    /// Handles a key like handle_key, but a recoverable error (a lock, a
+    /// task deleted by another process, history that no longer matches)
+    /// becomes a message and a reload instead of ending the program.
+    fn handle_key_safely(&mut self, db: &Db, key: key::Key) -> Result<(), engine::Error> {
+        let result = self.handle_key(db, key);
+        self.recover(db, result)
+    }
+
+    /// Turns a recoverable error into a message plus a reload of the data
+    /// the failed operation may have been working from; anything else is
+    /// passed on.
+    fn recover(&mut self, db: &Db, result: Result<(), engine::Error>) -> Result<(), engine::Error> {
+        let Err(err) = result else {
+            return Ok(());
+        };
+        if !err.is_recoverable() {
+            return Err(err);
+        }
+        if let Err(reload) = self.reload_external(db)
+            && !reload.is_recoverable()
+        {
+            return Err(reload);
+        }
+        self.status_line = Some(format!("error: {}", error_message(&err)));
+        Ok(())
     }
 
     fn handle_key(&mut self, db: &Db, key: key::Key) -> Result<(), engine::Error> {
@@ -388,8 +498,15 @@ impl App {
                 else {
                     unreachable!("mode was just matched as StatusManage");
                 };
-                if self.handle_manage_key(db, &mut state, key)? {
-                    self.mode = Mode::StatusManage(state);
+                // On an error the modal stays open, so its undo scope is
+                // never left behind without the screen that closes it.
+                match self.handle_manage_key(db, &mut state, key) {
+                    Ok(true) => self.mode = Mode::StatusManage(state),
+                    Ok(false) => {}
+                    Err(err) => {
+                        self.mode = Mode::StatusManage(state);
+                        return Err(err);
+                    }
                 }
             }
             Mode::ConfirmDelete { task_id, count } => {
@@ -419,8 +536,13 @@ impl App {
                 let Mode::Query(mut state) = std::mem::replace(&mut self.mode, Mode::Tree) else {
                     unreachable!("mode was just matched as Query");
                 };
-                if self.handle_query_key(db, &mut state, key)? {
-                    self.mode = Mode::Query(state);
+                match self.handle_query_key(db, &mut state, key) {
+                    Ok(true) => self.mode = Mode::Query(state),
+                    Ok(false) => {}
+                    Err(err) => {
+                        self.mode = Mode::Query(state);
+                        return Err(err);
+                    }
                 }
             }
             Mode::Help(_) => {
@@ -1312,6 +1434,28 @@ impl App {
     }
 }
 
+/// How often the TUI checks whether another process changed the database.
+const EXTERNAL_CHECK_INTERVAL: std::time::Duration = std::time::Duration::from_millis(500);
+
+/// Whether it is time to check for external changes again. Checked on
+/// every loop turn, not only when no key arrives, so that held-down keys
+/// cannot postpone it.
+fn external_check_due(last_check: std::time::Instant, now: std::time::Instant) -> bool {
+    now.duration_since(last_check) >= EXTERNAL_CHECK_INTERVAL
+}
+
+/// A one-line description of an engine error for the status line. A
+/// sqlite failure's own text ("database is locked") says more than the
+/// wrapper's "sqlite error".
+fn error_message(err: &engine::Error) -> String {
+    match err {
+        engine::Error::Sqlite(_) => err
+            .source()
+            .map_or_else(|| err.to_string(), |source| source.to_string()),
+        _ => err.to_string(),
+    }
+}
+
 fn run(
     terminal: &mut ratatui::DefaultTerminal,
     db: &Db,
@@ -1326,18 +1470,36 @@ fn run(
     if !warnings.is_empty() {
         app.status_line = Some(warnings.join("; "));
     }
+    let mut seen_version = db.data_version()?;
+    let mut last_check = std::time::Instant::now();
     while !app.should_quit {
         terminal.draw(|frame| draw(frame, &mut app))?;
-        if let event::Event::Key(key_event) = event::read()?
+        // Waiting at most one check interval keeps external changes showing
+        // up while no key is pressed.
+        if event::poll(EXTERNAL_CHECK_INTERVAL)?
+            && let event::Event::Key(key_event) = event::read()?
             && key_event.kind == event::KeyEventKind::Press
             && let Some(key) = key_from_event(&key_event)
         {
-            app.handle_key(db, key)?;
+            app.handle_key_safely(db, key)?;
         }
         // Handled here rather than in handle_key because the editor session
-        // needs the terminal, which only this loop owns.
+        // needs the terminal, which only this loop owns. The editor can take
+        // minutes, so external changes are checked right after it.
+        let mut check_now = false;
         if let Some(task_id) = app.pending_note_edit.take() {
             edit_note(terminal, db, &mut app, task_id)?;
+            check_now = true;
+        }
+        let now = std::time::Instant::now();
+        if check_now || external_check_due(last_check, now) {
+            last_check = now;
+            let version = db.data_version()?;
+            if version != seen_version {
+                seen_version = version;
+                let reloaded = app.reload_external(db);
+                app.recover(db, reloaded)?;
+            }
         }
     }
     Ok(())
@@ -1362,10 +1524,8 @@ fn edit_note(
     };
     match external_editor::edit_in_editor(terminal, &original)? {
         external_editor::EditOutcome::Changed(text) => {
-            db.set_note(task_id, &text)?;
-            app.reload(db)?;
-            app.select_task(task_id);
-            app.status_line = Some("note updated (u to undo)".to_string());
+            let stored = app.store_edited_note(db, task_id, &text, &std::env::temp_dir());
+            app.recover(db, stored)?;
         }
         external_editor::EditOutcome::Unchanged => {
             app.status_line = Some("note unchanged".to_string());
@@ -1783,6 +1943,241 @@ mod tests {
         app.rows
             .get(app.selected)
             .map(|row| app.tasks[row.task_index].id)
+    }
+
+    /// The TUI's handle and a second handle (as an MCP server would hold)
+    /// on one file database.
+    fn shared_db() -> (tempfile::TempDir, Db, Db) {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("stask.db");
+        let db = Db::open(&path, "tui").unwrap();
+        let other = Db::open(&path, "mcp:test").unwrap();
+        (dir, db, other)
+    }
+
+    // Tests the timing of external-change checks.
+    // Given: a last check at some instant
+    // When: asking just under and exactly at the check interval later
+    // Then: the check is not due yet, then due
+    #[test]
+    fn external_check_is_due_after_the_interval() {
+        let last = std::time::Instant::now();
+        let just_under = EXTERNAL_CHECK_INTERVAL - std::time::Duration::from_millis(1);
+
+        assert!(!external_check_due(last, last + just_under));
+        assert!(external_check_due(last, last + EXTERNAL_CHECK_INTERVAL));
+    }
+
+    // Tests that submitting a rename for a task another process deleted
+    // is reported instead of ending the program.
+    // Given: the TUI renaming "t", which another handle then deletes
+    // When: the new title is submitted
+    // Then: handling succeeds, an error message is shown, and the TUI is
+    //       back in the tree without the task
+    #[test]
+    fn rename_of_a_task_deleted_elsewhere_is_reported() {
+        let (_dir, db, other) = shared_db();
+        let t = db
+            .create_task(tail(None), "t", Some(db.default_status_id().unwrap()))
+            .unwrap();
+        let mut app = app_for(&db, db.list_all().unwrap());
+        app.run_command(id::RENAME_TASK);
+        other.delete_subtree(t.id).unwrap();
+
+        let result = app.handle_key_safely(&db, key::Key::Enter);
+
+        assert!(result.is_ok(), "got {result:?}");
+        assert!(matches!(app.mode, Mode::Tree));
+        assert!(app.tasks.is_empty());
+        assert!(
+            app.status_line
+                .as_deref()
+                .unwrap_or("")
+                .starts_with("error: "),
+            "got {:?}",
+            app.status_line
+        );
+    }
+
+    // Tests an error inside the status editor: the editor and its undo
+    // scope must survive, so closing it still works.
+    // Given: the status editor open, and another handle then creating a
+    //        task (so the newest step is not the TUI's)
+    // When: undo is pressed in the editor, then the editor is closed and
+    //       opened again
+    // Then: the undo is refused with a message while the editor stays
+    //       open; closing returns to the tree and reopening works
+    #[test]
+    fn error_in_status_editor_keeps_it_and_its_scope() {
+        let (_dir, db, other) = shared_db();
+        let mut app = app_for(&db, db.list_all().unwrap());
+        press(&mut app, &db, "S");
+        other
+            .create_task(tail(None), "x", Some(other.default_status_id().unwrap()))
+            .unwrap();
+
+        app.handle_key_safely(&db, key::Key::Char('u')).unwrap();
+        let stayed_open = matches!(app.mode, Mode::StatusManage(_));
+        let message = app.status_line.clone();
+        app.handle_key_safely(&db, key::Key::Char('q')).unwrap();
+        let closed = matches!(app.mode, Mode::Tree);
+        app.handle_key_safely(&db, key::Key::Char('S')).unwrap();
+
+        assert!(stayed_open);
+        assert!(message.unwrap_or_default().starts_with("error: "));
+        assert!(closed);
+        assert!(matches!(app.mode, Mode::StatusManage(_)));
+    }
+
+    // Tests undo after a write the history did not record.
+    // Given: a task created through the TUI's handle, then deleted by a
+    //        plain sqlite connection
+    // When: "u" is pressed twice
+    // Then: the first press reports the mismatch, and the second finds
+    //       nothing to undo instead of failing again
+    #[test]
+    fn diverged_history_is_reported_once_then_undo_works() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("stask.db");
+        let db = Db::open(&path, "tui").unwrap();
+        let t = db
+            .create_task(tail(None), "t", Some(db.default_status_id().unwrap()))
+            .unwrap();
+        rusqlite::Connection::open(&path)
+            .unwrap()
+            .execute("DELETE FROM tasks WHERE id = ?1", [t.id])
+            .unwrap();
+        let mut app = app_for(&db, db.list_all().unwrap());
+
+        app.handle_key_safely(&db, key::Key::Char('u')).unwrap();
+        let first = app.status_line.clone().unwrap_or_default();
+        app.handle_key_safely(&db, key::Key::Char('u')).unwrap();
+
+        assert!(first.contains("undo history"), "got {first}");
+        assert_eq!(app.status_line.as_deref(), Some("nothing to undo"));
+    }
+
+    // Tests saving an edited note for a task deleted while the editor was
+    // open: the text must not be lost.
+    // Given: a task deleted by another handle after its note edit began
+    // When: the edited text is stored
+    // Then: it is written to a file in the given directory, and the message
+    //       names that file
+    #[test]
+    fn edited_note_of_a_deleted_task_is_kept_in_a_file() {
+        let (dir, db, other) = shared_db();
+        let t = db
+            .create_task(tail(None), "t", Some(db.default_status_id().unwrap()))
+            .unwrap();
+        let mut app = app_for(&db, db.list_all().unwrap());
+        other.delete_subtree(t.id).unwrap();
+
+        app.store_edited_note(&db, t.id, "my notes", dir.path())
+            .unwrap();
+
+        let kept = dir.path().join(format!("stask-note-{}.txt", t.id));
+        assert_eq!(std::fs::read_to_string(&kept).unwrap(), "my notes");
+        assert!(
+            app.status_line
+                .as_deref()
+                .unwrap_or("")
+                .contains(&kept.display().to_string())
+        );
+    }
+
+    // Tests picking up a task another process created.
+    // Given: the TUI showing tasks "a" and "b" with the cursor on "b"
+    // When: another handle creates "c", and the TUI reloads external changes
+    // Then: "c" is listed and the cursor is still on "b"
+    #[test]
+    fn reload_external_shows_new_tasks_and_keeps_the_cursor() {
+        let (_dir, db, other) = shared_db();
+        let status = Some(db.default_status_id().unwrap());
+        db.create_task(tail(None), "a", status).unwrap();
+        let b = db.create_task(tail(None), "b", status).unwrap();
+        let mut app = app_for(&db, db.list_all().unwrap());
+        app.select_task(b.id);
+
+        other.create_task(tail(None), "c", status).unwrap();
+        app.reload_external(&db).unwrap();
+
+        assert_eq!(app.tasks.len(), 3);
+        assert_eq!(app.rows.len(), 3);
+        assert_eq!(selected_id(&app), Some(b.id));
+    }
+
+    // Tests renaming a task another process deletes meanwhile.
+    // Given: the TUI in the middle of renaming "t"
+    // When: another handle deletes "t", and the TUI reloads
+    // Then: the input is closed and a message says the task is gone
+    #[test]
+    fn reload_external_leaves_input_for_a_deleted_task() {
+        let (_dir, db, other) = shared_db();
+        let t = db
+            .create_task(tail(None), "t", Some(db.default_status_id().unwrap()))
+            .unwrap();
+        let mut app = app_for(&db, db.list_all().unwrap());
+        app.run_command(id::RENAME_TASK);
+        press(&mut app, &db, "x");
+
+        other.delete_subtree(t.id).unwrap();
+        app.reload_external(&db).unwrap();
+
+        assert!(matches!(app.mode, Mode::Tree));
+        assert!(
+            app.status_line.as_deref().unwrap_or("").contains("deleted"),
+            "got {:?}",
+            app.status_line
+        );
+    }
+
+    // Tests that an unrelated external change leaves typing alone.
+    // Given: the TUI in the middle of renaming "t", with "x" typed
+    // When: another handle creates a different task, and the TUI reloads
+    // Then: the rename input is still open with the typed text
+    #[test]
+    fn reload_external_keeps_input_while_its_task_exists() {
+        let (_dir, db, other) = shared_db();
+        let status = Some(db.default_status_id().unwrap());
+        db.create_task(tail(None), "t", status).unwrap();
+        let mut app = app_for(&db, db.list_all().unwrap());
+        app.run_command(id::RENAME_TASK);
+        press(&mut app, &db, "x");
+        let typed = match &app.mode {
+            Mode::Input { editor, .. } => editor.text().to_string(),
+            _ => panic!("rename input should be open"),
+        };
+
+        other.create_task(tail(None), "other", status).unwrap();
+        app.reload_external(&db).unwrap();
+
+        match &app.mode {
+            Mode::Input { editor, .. } => assert_eq!(editor.text(), typed),
+            _ => panic!("rename input should still be open"),
+        }
+    }
+
+    // Tests that a pending delete counts what it would really delete.
+    // Given: the TUI asking to confirm deleting "a" (one task)
+    // When: another handle adds a child under "a", and the TUI reloads
+    // Then: the prompt now counts two tasks
+    #[test]
+    fn reload_external_recounts_a_pending_delete() {
+        let (_dir, db, other) = shared_db();
+        let status = Some(db.default_status_id().unwrap());
+        let a = db.create_task(tail(None), "a", status).unwrap();
+        let mut app = app_for(&db, db.list_all().unwrap());
+        app.mode = Mode::ConfirmDelete {
+            task_id: a.id,
+            count: 1,
+        };
+
+        other
+            .create_task(tail(Some(a.id)), "child", status)
+            .unwrap();
+        app.reload_external(&db).unwrap();
+
+        assert!(matches!(app.mode, Mode::ConfirmDelete { count: 2, .. }));
     }
 
     // Tests the vim-style half-page jumps in the task tree.
