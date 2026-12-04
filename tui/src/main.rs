@@ -428,26 +428,36 @@ impl App {
                     self.mode = Mode::Help(state);
                 }
             }
-            Mode::StatusSelect { task_id } => match key {
-                key::Key::Esc => self.mode = Mode::Tree,
-                key::Key::Char(c) => {
-                    // Keys come from the user's status definitions, not the
-                    // keymap; unbound keys are ignored so a typo cannot
-                    // close the menu or change anything.
-                    let status_id = self
+            Mode::StatusSelect { task_id } => {
+                // The keymap is asked first, so its fixed "none" key wins
+                // over a status that happens to use the same key.
+                let command = self.keymap.lookup(
+                    command::Context::StatusSelect,
+                    key::KeySeq::from(key).as_slice(),
+                );
+                let chosen = match (command, key) {
+                    (keymap::Lookup::Match(id::STATUS_CLEAR), _) => Some(None),
+                    (_, key::Key::Esc) => {
+                        self.mode = Mode::Tree;
+                        None
+                    }
+                    // Other keys come from the user's status definitions;
+                    // unbound ones are ignored so a typo cannot close the
+                    // menu or change anything.
+                    (_, key::Key::Char(c)) => self
                         .statuses
                         .iter()
                         .find(|status| status.key == c)
-                        .map(|status| status.id);
-                    if let Some(status_id) = status_id {
-                        db.set_status(task_id, Some(status_id))?;
-                        self.mode = Mode::Tree;
-                        self.reload(db)?;
-                        self.select_task(task_id);
-                    }
+                        .map(|status| Some(status.id)),
+                    _ => None,
+                };
+                if let Some(status_id) = chosen {
+                    db.set_status(task_id, status_id)?;
+                    self.mode = Mode::Tree;
+                    self.reload(db)?;
+                    self.select_task(task_id);
                 }
-                _ => {}
-            },
+            }
         }
         Ok(())
     }
@@ -2322,6 +2332,67 @@ mod tests {
             .map(|t| t.status_id)
             .collect();
         assert_eq!(status_ids, [Some(default_status(&db)), Some(doing)]);
+    }
+
+    // Tests turning a task into a category from the status menu.
+    // Given: a task with the default status and the status menu open
+    // When: "-" is pressed
+    // Then: the task has no status, the menu is closed, and the cursor
+    //       stays on the task
+    #[test]
+    fn dash_in_status_menu_clears_the_status() {
+        let db = Db::open_in_memory("test").unwrap();
+        let target = db
+            .create_task(tail(None), "t", Some(default_status(&db)))
+            .unwrap();
+        let mut app = app_for(&db, db.list_all().unwrap());
+        app.run_command(id::SET_STATUS);
+
+        app.handle_key(&db, key::Key::Char('-')).unwrap();
+
+        assert!(matches!(app.mode, Mode::Tree));
+        assert_eq!(db.list_all().unwrap()[0].status_id, None);
+        assert_eq!(selected_id(&app), Some(target.id));
+    }
+
+    // Tests that the fixed "none" key wins over a status using the same key.
+    // Given: a status whose key is "-", and a task with the status menu open
+    // When: "-" is pressed
+    // Then: the task's status is cleared rather than set to that status
+    #[test]
+    fn dash_clears_even_when_a_status_uses_it() {
+        let db = Db::open_in_memory("test").unwrap();
+        db.create_status("dash", engine::StatusKind::Open, "white", '-')
+            .unwrap();
+        db.create_task(tail(None), "t", Some(default_status(&db)))
+            .unwrap();
+        let mut app = app_for(&db, db.list_all().unwrap());
+        app.run_command(id::SET_STATUS);
+
+        app.handle_key(&db, key::Key::Char('-')).unwrap();
+
+        assert_eq!(db.list_all().unwrap()[0].status_id, None);
+    }
+
+    // Tests that the "none" key follows the config.
+    // Given: a config binding status.clear to "n" in status_select, and a
+    //        task with the status menu open
+    // When: "n" is pressed
+    // Then: the task's status is cleared
+    #[test]
+    fn rebound_status_clear_key_clears_the_status() {
+        let db = Db::open_in_memory("test").unwrap();
+        db.create_task(tail(None), "t", Some(default_status(&db)))
+            .unwrap();
+        let mut app = app_for(&db, db.list_all().unwrap());
+        app.keymap = config::parse("[keymap.status_select]\n\"status.clear\" = \"n\"\n")
+            .unwrap()
+            .keymap;
+        app.run_command(id::SET_STATUS);
+
+        app.handle_key(&db, key::Key::Char('n')).unwrap();
+
+        assert_eq!(db.list_all().unwrap()[0].status_id, None);
     }
 
     // Tests cancelling the status menu.
