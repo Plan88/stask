@@ -1870,7 +1870,9 @@ fn draw_popup(frame: &mut ratatui::Frame, app: &App, today: &str) -> usize {
 }
 
 /// Draws the due-date calendar as a small bordered popup in the middle of
-/// the screen, sized to the month instead of the large modal popup.
+/// the screen, sized to the month instead of the large modal popup. The
+/// top edge is placed as if for the tallest month, so paging between
+/// months of four, five and six weeks only moves the bottom edge.
 fn draw_calendar(
     frame: &mut ratatui::Frame,
     app: &App,
@@ -1887,10 +1889,13 @@ fn draw_calendar(
     let area = frame.area();
     // Two border columns plus one space of padding on each side.
     let width = (calendar::WIDTH + 4).min(area.width);
-    let height = (lines.len() as u16 + 2).min(area.height);
+    // Two border rows around the lines.
+    let tallest = (calendar::MAX_LINES + 2).min(area.height);
+    let top = (area.height - tallest) / 2;
+    let height = (lines.len() as u16 + 2).min(area.height - top);
     let popup = Rect {
         x: area.x + (area.width - width) / 2,
-        y: area.y + (area.height - height) / 2,
+        y: area.y + top,
         width,
         height,
     };
@@ -5313,6 +5318,37 @@ mod tests {
 
         assert!(screen.contains("December 2026"), "{screen}");
         assert!(screen.contains("Mo Tu We Th Fr Sa Su"), "{screen}");
+    }
+
+    // Tests that the calendar's top edge stays put while months of four,
+    // five and six weeks change only its height.
+    // Given: a task with the calendar open on 2026-12 (five weeks)
+    // When: frames are rendered there, on 2027-02 (four weeks) and on
+    //       2027-05 (six weeks)
+    // Then: the popup's top border is on the same row in all three
+    #[test]
+    fn calendar_top_edge_stays_put_across_month_heights() {
+        let db = Db::open_in_memory("test").unwrap();
+        let target = db
+            .create_task(tail(None), "t", Some(default_status(&db)))
+            .unwrap();
+        let mut app = app_for(&db, db.list_all().unwrap());
+        let top_row = |app: &mut App, month: &str| {
+            app.mode = Mode::DueSelect {
+                task_id: target.id,
+                state: calendar::CalendarState::new(date(&format!("{month}-01"))),
+            };
+            rendered_rows(app, 60, 20)
+                .iter()
+                .position(|row| row.contains("┌ due"))
+                .unwrap()
+        };
+
+        let five = top_row(&mut app, "2026-12");
+        let four = top_row(&mut app, "2027-02");
+        let six = top_row(&mut app, "2027-05");
+
+        assert_eq!((four, six), (five, five));
     }
 
     // Tests that a modal view is drawn as a popup over the task tree.

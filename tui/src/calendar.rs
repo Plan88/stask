@@ -9,6 +9,10 @@ use ratatui::text::{Line, Span};
 /// Columns one calendar line takes: seven two-digit days and six spaces.
 pub const WIDTH: u16 = 20;
 
+/// Lines the tallest month takes: the title, the weekday names and six
+/// weeks.
+pub const MAX_LINES: u16 = 8;
+
 /// Which weekday a calendar row starts on (`week_start` in the config).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Deserialize)]
 #[serde(rename_all = "lowercase")]
