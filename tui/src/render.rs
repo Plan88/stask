@@ -358,8 +358,8 @@ mod tests {
     // Tests the filter-menu candidate line.
     // Given: the five seeded statuses
     // When: the filter menu line is built
-    // Then: it lists all/open, one "<key> <label>" entry per status, and
-    //       the overdue choice, in that order
+    // Then: it lists all/open, one "<key> <label>" entry per status, then
+    //       the no-status and overdue choices, in that order
     #[test]
     fn filter_menu_line_lists_fixed_choices_and_statuses() {
         let statuses = seeded_statuses();
@@ -368,7 +368,7 @@ mod tests {
 
         assert_eq!(
             line,
-            "a all  o open  t Todo  r Ready  d Doing  x Done  c Cancelled  ! overdue"
+            "a all  o open  t Todo  r Ready  d Doing  x Done  c Cancelled  - none  ! overdue"
         );
     }
 
@@ -407,6 +407,10 @@ mod tests {
         assert_eq!(
             tree_header(Some("work".to_string()), Filter::Open, &statuses),
             Some("work | filter: open".to_string())
+        );
+        assert_eq!(
+            tree_header(None, Filter::NoStatus, &statuses),
+            Some("filter: none".to_string())
         );
     }
 

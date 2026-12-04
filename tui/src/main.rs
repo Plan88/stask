@@ -4153,6 +4153,25 @@ mod tests {
         assert!(app.rows.is_empty(), "the open filter hides done tasks");
     }
 
+    // Tests narrowing the tree to categories (tasks without a status).
+    // Given: a category and a task with the default status
+    // When: "f" then "-" are pressed
+    // Then: the filter becomes NoStatus and only the category's row is left
+    #[test]
+    fn f_then_dash_shows_only_categories() {
+        let db = Db::open_in_memory("test").unwrap();
+        let category = db.create_task(tail(None), "category", None).unwrap();
+        db.create_task(tail(None), "task", Some(default_status(&db)))
+            .unwrap();
+        let mut app = app_for(&db, db.list_all().unwrap());
+
+        press(&mut app, &db, "f-");
+
+        assert_eq!(app.filter, engine::Filter::NoStatus);
+        assert_eq!(app.rows.len(), 1);
+        assert_eq!(selected_id(&app), Some(category.id));
+    }
+
     // Tests filtering the tree to one status from the menu.
     // Given: a task on the default status and one on the "Doing" status
     //        (seeded menu key "d")

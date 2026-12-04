@@ -36,7 +36,10 @@ pub const FILTER_KEYS_BEFORE_STATUSES: [(char, Filter); 2] =
     [('a', Filter::All), ('o', Filter::Open)];
 
 /// Fixed one-key choices listed after the per-status entries.
-pub const FILTER_KEYS_AFTER_STATUSES: [(char, Filter); 1] = [('!', Filter::Overdue)];
+/// `-` is fixed like the other filter keys; only the status menu's "none"
+/// key is configurable, because that menu already takes keymap commands.
+pub const FILTER_KEYS_AFTER_STATUSES: [(char, Filter); 2] =
+    [('-', Filter::NoStatus), ('!', Filter::Overdue)];
 
 /// Resolves a filter-menu key press: the fixed choices first, then one key
 /// per status (from the status definitions, like the status-select menu).
@@ -125,7 +128,7 @@ pub fn filter_name(filter: Filter, statuses: &[Status]) -> String {
         Filter::Open => "open".to_string(),
         Filter::All => "all".to_string(),
         Filter::Overdue => "overdue".to_string(),
-        Filter::NoStatus => "no status".to_string(),
+        Filter::NoStatus => "none".to_string(),
         Filter::Status(status_id) => statuses
             .iter()
             .find(|s| s.id == status_id)
@@ -463,7 +466,7 @@ mod tests {
     // Tests the filter-menu key resolution.
     // Given: the seeded statuses (keys t/r/d/x/c)
     // When: the fixed keys, a status key and an unbound key are resolved
-    // Then: a/o/! map to their fixed filters, a status key maps to a status
+    // Then: a/o/-/! map to their fixed filters, a status key maps to a status
     //       filter, and an unbound key maps to None
     #[test]
     fn filter_from_key_resolves_fixed_and_status_keys() {
@@ -474,6 +477,7 @@ mod tests {
         assert_eq!(filter_from_key(&statuses, 'o'), Some(Filter::Open));
         assert_eq!(filter_from_key(&statuses, '!'), Some(Filter::Overdue));
         assert_eq!(filter_from_key(&statuses, 'd'), Some(Filter::Status(doing)));
+        assert_eq!(filter_from_key(&statuses, '-'), Some(Filter::NoStatus));
         assert_eq!(filter_from_key(&statuses, 'z'), None);
     }
 
