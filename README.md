@@ -90,6 +90,8 @@ Options (before or after `mcp`):
 |---|---|
 | `--config <path>` | Use this config file instead of the default location |
 | `--db <path>` | Use this database file (overrides the config) |
+| `-h`, `--help` | Show the usage |
+| `-V`, `--version` | Show the version |
 
 Flags take their value as the next argument (`--db x`; `--db=x` is not
 accepted). Unknown arguments, and a flag given twice, are errors.
