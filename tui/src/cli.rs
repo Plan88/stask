@@ -8,6 +8,10 @@ pub enum Mode {
     Tui,
     /// Serve the task database to AI agents over stdio (`stask mcp`).
     Mcp,
+    /// Print the usage and exit (`-h`, `--help`).
+    Help,
+    /// Print the version and exit (`-V`, `--version`).
+    Version,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -23,18 +27,30 @@ pub enum Error {
     MissingValue(String),
     #[error("{0} is given more than once")]
     Repeated(String),
-    #[error("unknown argument `{0}` (usage: stask [mcp] [--db PATH] [--config PATH])")]
+    #[error("unknown argument `{0}` (see stask --help)")]
     Unknown(String),
 }
 
 /// Parses the arguments after the program name. Flags and their values may
 /// come before or after `mcp`.
 pub fn parse(args: impl IntoIterator<Item = String>) -> Result<Args, Error> {
+    let args: Vec<String> = args.into_iter().collect();
     let mut parsed = Args {
         mode: Mode::Tui,
         db: None,
         config: None,
     };
+    // Asking for help or the version always works, whatever else is on the
+    // line (even a mistake the help would explain).
+    let asked = |flags: [&str; 2]| args.iter().any(|arg| flags.contains(&arg.as_str()));
+    if asked(["-h", "--help"]) {
+        parsed.mode = Mode::Help;
+        return Ok(parsed);
+    }
+    if asked(["-V", "--version"]) {
+        parsed.mode = Mode::Version;
+        return Ok(parsed);
+    }
     let mut args = args.into_iter();
     while let Some(arg) = args.next() {
         let slot = match arg.as_str() {
@@ -55,6 +71,24 @@ pub fn parse(args: impl IntoIterator<Item = String>) -> Result<Args, Error> {
         *slot = Some(PathBuf::from(value));
     }
     Ok(parsed)
+}
+
+/// What `stask --help` prints.
+pub fn usage() -> String {
+    format!(
+        "stask {} - a keyboard-driven TUI task manager
+
+Usage: stask [mcp] [--db PATH] [--config PATH]
+
+  (none)           start the TUI
+  mcp              serve the tasks to AI agents over MCP (stdio)
+  --db PATH        use this database file
+  --config PATH    use this config file
+  -h, --help       show this help
+  -V, --version    show the version
+",
+        env!("CARGO_PKG_VERSION")
+    )
 }
 
 #[cfg(test)]
@@ -146,6 +180,31 @@ mod tests {
         assert_eq!(
             parse_strs(&["--db", "a", "--db", "b"]),
             Err(Error::Repeated("--db".to_string()))
+        );
+    }
+
+    // Tests that help and version win over everything else on the line, so
+    // asking for them always works.
+    // Given: -h, --help, -V and --version, alone and next to other
+    //        arguments (even ones that would be errors)
+    // When: they are parsed
+    // Then: help gives Help, version gives Version, and help wins when both
+    //       are given
+    #[test]
+    fn help_and_version_take_precedence() {
+        for args in [&["-h"][..], &["--help"], &["mcp", "--help"], &["foo", "-h"]] {
+            assert_eq!(parse_strs(args).map(|a| a.mode), Ok(Mode::Help), "{args:?}");
+        }
+        for args in [&["-V"][..], &["--version"], &["--db", "x", "-V"]] {
+            assert_eq!(
+                parse_strs(args).map(|a| a.mode),
+                Ok(Mode::Version),
+                "{args:?}"
+            );
+        }
+        assert_eq!(
+            parse_strs(&["--version", "--help"]).map(|a| a.mode),
+            Ok(Mode::Help)
         );
     }
 }

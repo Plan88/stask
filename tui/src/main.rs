@@ -48,6 +48,19 @@ fn main() -> Result<(), Box<dyn Error>> {
             std::process::exit(2);
         }
     };
+    // Answered before touching the config or the database, so they work on
+    // any machine.
+    match args.mode {
+        cli::Mode::Help => {
+            print!("{}", cli::usage());
+            return Ok(());
+        }
+        cli::Mode::Version => {
+            println!("stask {}", env!("CARGO_PKG_VERSION"));
+            return Ok(());
+        }
+        cli::Mode::Tui | cli::Mode::Mcp => {}
+    }
     // The config may name the database, so it is read first. A broken config
     // or an unresolvable path is a user mistake, not a crash: explain the
     // whole cause chain and stop before touching the terminal state.
@@ -71,6 +84,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         cli::Mode::Tui => "tui",
         // Replaced by the client's own name once it introduces itself.
         cli::Mode::Mcp => "mcp",
+        cli::Mode::Help | cli::Mode::Version => unreachable!("answered above"),
     };
     let db = match Db::open(&db_path, actor) {
         Ok(db) => db,
