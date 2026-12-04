@@ -8,6 +8,24 @@ pub use query::{Filter, Query, Sort};
 pub use status::{Status, StatusKind, StatusMove};
 pub use task::{Task, TaskMove, TaskSnapshot};
 
+/// A failure reported by SQLite. Opaque so that the rusqlite version stays
+/// out of the public API: updating rusqlite must not force a major release.
+/// The original error is still reachable through [`std::error::Error::source`].
+#[derive(Debug)]
+pub struct SqliteError(rusqlite::Error);
+
+impl std::fmt::Display for SqliteError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("sqlite error")
+    }
+}
+
+impl std::error::Error for SqliteError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(&self.0)
+    }
+}
+
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
     #[error("sqlite error")]
@@ -51,4 +69,26 @@ pub enum Error {
     /// UndoScopeAlreadyActive.
     #[error("no undo scope is active")]
     UndoScopeNotActive,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::error::Error as _;
+
+    // Tests that the opaque SqliteError still exposes the rusqlite error it wraps.
+    // Given: a SqliteError wrapping rusqlite's QueryReturnedNoRows
+    // When: its source is downcast to rusqlite::Error
+    // Then: the downcast succeeds and yields the very same error
+    #[test]
+    fn sqlite_error_source_is_the_wrapped_rusqlite_error() {
+        let err = SqliteError(rusqlite::Error::QueryReturnedNoRows);
+
+        let source = err.source().expect("SqliteError must expose its source");
+
+        assert!(matches!(
+            source.downcast_ref::<rusqlite::Error>(),
+            Some(rusqlite::Error::QueryReturnedNoRows)
+        ));
+    }
 }
