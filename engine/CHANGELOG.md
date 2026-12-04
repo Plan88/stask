@@ -7,6 +7,44 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [2.0.0](https://github.com/Plan88/stask/compare/stask-engine-v1.3.1...stask-engine-v2.0.0) - 2026-12-04
+
+### Added
+
+- pick due dates on a month calendar
+- add Db::create_tree and Db::set_actor
+- add Error::is_recoverable for UIs that reload and carry on
+- keep categories without status when pasting
+- [**breaking**] filter searches in memory with Rollup
+- [**breaking**] add Rollup for effective openness, progress and filters
+- [**breaking**] make a task's status optional
+- [**breaking**] place tasks with a Placement instead of parent + display order
+- [**breaking**] share a persistent undo history between processes
+- add the shared undo history tables to schema v2
+- [**breaking**] migrate to schema v2 with AUTOINCREMENT ids and nullable status
+- [**breaking**] report newer databases as Error::UnsupportedSchema
+- add Db::load_all returning a consistent Snapshot
+- add Db::data_version to detect other connections' commits
+- take the write lock up front in write transactions
+- open databases in WAL mode
+- add Error::is_busy for lock timeouts
+- [**breaking**] hide rusqlite behind SqliteError and make Error non_exhaustive
+- add opaque SqliteError wrapping rusqlite errors
+
+### Fixed
+
+- keep edits undone in a scope from coming back through redo
+- pin the busy timeout and stamp writes under the write lock
+- read subtree snapshots and searches in one transaction
+- keep read-only databases openable when switching to WAL
+
+### Other
+
+- document categories, the shared undo, MCP and upgrading to 2.0
+- run schema migrations in one transaction
+- pin busy classification, retries and lock waiting
+- build undo descriptions inside the write transaction
+
 ## [1.3.1](https://github.com/Plan88/stask/compare/stask-engine-v1.3.0...stask-engine-v1.3.1) - 2026-12-04
 
 ### Fixed
