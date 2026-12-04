@@ -7,8 +7,9 @@ use crate::{
     task::SnapshotNode,
 };
 
+/// Runs inside the transaction `migrate` opens, so it has no BEGIN or
+/// COMMIT of its own.
 const MIGRATION_V1: &str = "
-BEGIN;
 CREATE TABLE statuses (
   id            INTEGER PRIMARY KEY,
   label         TEXT    NOT NULL,
@@ -39,7 +40,6 @@ CREATE TABLE tasks (
 );
 CREATE INDEX idx_tasks_parent ON tasks(parent_id, display_order);
 PRAGMA user_version = 1;
-COMMIT;
 ";
 
 /// One undoable user action: the closed, mutually disjoint ranges of undolog
@@ -1269,9 +1269,27 @@ fn migrate(conn: &Connection) -> Result<(), Error> {
         )
         .into());
     }
-    if version < 1 {
-        conn.execute_batch(MIGRATION_V1)?;
+    if version == SCHEMA_VERSION {
+        // Nothing to write, so no transaction: read-only files still open.
+        return Ok(());
     }
+    // Table rebuilds need foreign keys off, and the pragma is a no-op inside
+    // a transaction, so it is toggled around it, and always switched back.
+    conn.execute_batch("PRAGMA foreign_keys = OFF")?;
+    let migrated = run_migrations(conn, version);
+    let restored = conn.execute_batch("PRAGMA foreign_keys = ON");
+    migrated?;
+    Ok(restored?)
+}
+
+/// Applies every migration after `version` in one transaction, so a failure
+/// leaves the file exactly as it was.
+fn run_migrations(conn: &Connection, version: i64) -> Result<(), Error> {
+    let tx = conn.unchecked_transaction()?;
+    if version < 1 {
+        tx.execute_batch(MIGRATION_V1)?;
+    }
+    tx.commit()?;
     Ok(())
 }
 
