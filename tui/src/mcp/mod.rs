@@ -25,9 +25,10 @@ and a status. Statuses are user-defined (see list_statuses); each has a kind: \
 open, done or cancelled. A task without a status is a category: it only \
 groups its children. A category counts as open (still needing work) while it \
 has no children yet, or while one of its direct children is open; a child \
-with a status is judged by that status alone. A person may be using the same tasks in the stask TUI at the same time. \
-Every change you make is recorded under your name, and the person can undo \
-it; you can undo only your own latest change.";
+with a status is judged by that status alone. A person may be using the \
+same tasks in the stask TUI at the same time. Every change you make is \
+recorded under your name, and the person can undo it; you can undo only \
+your own latest change.";
 
 /// The server state shared by every tool call. Tools run one at a time on
 /// a single-threaded runtime, so the lock is never contended; it exists
