@@ -23,8 +23,9 @@ stask is a personal task manager. Tasks form a tree of any depth; each task \
 has a title, an optional note (Markdown), an optional due date (YYYY-MM-DD) \
 and a status. Statuses are user-defined (see list_statuses); each has a kind: \
 open, done or cancelled. A task without a status is a category: it only \
-groups its children, and it counts as open while one of its direct children \
-does. A person may be using the same tasks in the stask TUI at the same time. \
+groups its children. A category counts as open (still needing work) while it \
+has no children yet, or while one of its direct children is open; a child \
+with a status is judged by that status alone. A person may be using the same tasks in the stask TUI at the same time. \
 Every change you make is recorded under your name, and the person can undo \
 it; you can undo only your own latest change.";
 
