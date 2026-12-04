@@ -64,6 +64,10 @@ pub(crate) struct SnapshotNode {
     pub(crate) parent: Option<usize>,
     pub(crate) title: String,
     pub(crate) note: String,
+    /// Whether the original had a status. Only "no status" is kept on
+    /// paste: a copy of a category stays a category, while every other
+    /// copy starts over with the status given to paste.
+    pub(crate) had_status: bool,
 }
 
 #[cfg(test)]
@@ -75,6 +79,7 @@ mod tests {
             parent,
             title: title.to_string(),
             note: String::new(),
+            had_status: true,
         }
     }
 

@@ -830,12 +830,16 @@ impl Db {
         let tx = self.begin_read()?;
         ensure_task_exists(&tx, id)?;
         let ids = collect_subtree_ids(&tx, id)?;
-        let mut stmt = tx.prepare("SELECT parent_id, title, note FROM tasks WHERE id = ?1")?;
+        let mut stmt = tx.prepare(
+            "SELECT parent_id, title, note, status_id IS NOT NULL FROM tasks WHERE id = ?1",
+        )?;
         let mut index_of = std::collections::HashMap::with_capacity(ids.len());
         let mut nodes = Vec::with_capacity(ids.len());
         for (index, &task_id) in ids.iter().enumerate() {
-            let (parent_id, title, note): (Option<i64>, String, String) =
-                stmt.query_row([task_id], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?;
+            let (parent_id, title, note, had_status): (Option<i64>, String, String, bool) = stmt
+                .query_row([task_id], |row| {
+                    Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
+                })?;
             // Preorder visits every parent first, so its index is always
             // known here; the root's own parent lies outside the subtree.
             let parent = if index == 0 {
@@ -848,6 +852,7 @@ impl Db {
                 parent,
                 title,
                 note,
+                had_status,
             });
         }
         Ok(TaskSnapshot { nodes })
@@ -855,8 +860,9 @@ impl Db {
 
     /// Recreates a snapshot as new tasks under `parent_id`, placed like
     /// create_task places a new task (right after display_order `after`, or
-    /// at the tail), and returns the new root's id. Every copy gets
-    /// `status_id`, no due date and fresh timestamps. One undo step.
+    /// at the tail), and returns the new root's id. Every copy that had a
+    /// status gets `status_id` (categories stay without one), no due date
+    /// and fresh timestamps. One undo step.
     pub fn paste_subtree(
         &self,
         snapshot: &TaskSnapshot,
@@ -886,7 +892,7 @@ impl Db {
                     display_order,
                     &node.title,
                     &node.note,
-                    Some(status_id),
+                    node.had_status.then_some(status_id),
                     &now,
                 )?);
             }
@@ -5186,6 +5192,44 @@ mod tests {
             .find(|s| s.kind == StatusKind::Done)
             .unwrap()
             .id
+    }
+
+    // Tests that pasting keeps categories as categories (U1): only "has no
+    // status" survives a copy; every task that had one gets the given one.
+    // Given: category c over a done task d, which has a category child e
+    // When: c's subtree is copied and pasted at the root with the default
+    //       status
+    // Then: the copies of c and e have no status, and the copy of d has the
+    //       default status, not Done
+    #[test]
+    fn paste_keeps_categories_without_status() {
+        let db = Db::open_in_memory("test").unwrap();
+        let c = db.create_task(tail(None), "c", None).unwrap();
+        let d = db
+            .create_task(tail(Some(c.id)), "d", Some(done_status(&db)))
+            .unwrap();
+        db.create_task(tail(Some(d.id)), "e", None).unwrap();
+        let snapshot = db.snapshot_subtree(c.id).unwrap();
+
+        let root = db
+            .paste_subtree(&snapshot, tail(None), default_status(&db))
+            .unwrap();
+
+        let copies: Vec<(String, Option<i64>)> = db
+            .list_all()
+            .unwrap()
+            .into_iter()
+            .filter(|t| t.id >= root)
+            .map(|t| (t.title, t.status_id))
+            .collect();
+        assert_eq!(
+            copies,
+            [
+                ("c".to_string(), None),
+                ("d".to_string(), Some(default_status(&db))),
+                ("e".to_string(), None),
+            ]
+        );
     }
 
     // Tests that tasks without a status are found like any other.
