@@ -35,11 +35,14 @@ pub struct TaskView {
     pub status_id: Option<i64>,
     /// The status label; null for a category (a task without a status).
     pub status: Option<String>,
-    /// Whether the task still needs work. A category is open while one of
-    /// its direct children is.
+    /// Whether the task still needs work. A task with a status is open when
+    /// the status's kind is open. A category is open while it has no
+    /// children yet, or while one of its direct children is open.
     pub open: bool,
-    /// For categories: how many direct children are finished, out of those
-    /// that count (cancelled ones do not).
+    /// For categories: how many direct children are finished (not open),
+    /// out of those that count. Cancelled children do not count, nor do
+    /// child categories with nothing to count; an empty child category
+    /// counts as not finished.
     pub progress: Option<Progress>,
     pub due: Option<String>,
     pub child_count: usize,

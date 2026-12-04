@@ -119,6 +119,11 @@ fn mcp_server_answers_initialize() {
     );
     let instructions = result["instructions"].as_str().unwrap_or_default();
     assert!(instructions.contains("status"), "got {instructions:?}");
+    // Agents misread empty categories without this rule spelled out.
+    assert!(
+        instructions.contains("no children yet"),
+        "got {instructions:?}"
+    );
 }
 
 // Tests that the read-only tools are offered and marked as such.
