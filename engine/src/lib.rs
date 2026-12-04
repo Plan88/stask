@@ -101,6 +101,32 @@ mod tests {
     use super::*;
     use std::error::Error as _;
 
+    // Tests which sqlite result codes count as busy. Every SQLITE_BUSY
+    // variant means "another connection holds the lock, retry later";
+    // SQLITE_LOCKED is a conflict within one connection and is not.
+    // Given: sqlite failures built from extended result codes
+    // When: is_busy() is asked for each
+    // Then: BUSY, BUSY_SNAPSHOT, BUSY_RECOVERY and BUSY_TIMEOUT are busy;
+    //       LOCKED and READONLY are not
+    #[test]
+    fn is_busy_covers_every_busy_result_code() {
+        use rusqlite::ffi;
+        let failure =
+            |code| -> Error { rusqlite::Error::SqliteFailure(ffi::Error::new(code), None).into() };
+
+        for code in [
+            ffi::SQLITE_BUSY,
+            ffi::SQLITE_BUSY_SNAPSHOT,
+            ffi::SQLITE_BUSY_RECOVERY,
+            ffi::SQLITE_BUSY_TIMEOUT,
+        ] {
+            assert!(failure(code).is_busy(), "code {code} must be busy");
+        }
+        for code in [ffi::SQLITE_LOCKED, ffi::SQLITE_READONLY] {
+            assert!(!failure(code).is_busy(), "code {code} must not be busy");
+        }
+    }
+
     // Tests that the opaque SqliteError still exposes the rusqlite error it wraps.
     // Given: a SqliteError wrapping rusqlite's QueryReturnedNoRows
     // When: its source is downcast to rusqlite::Error

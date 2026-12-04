@@ -1431,12 +1431,14 @@ mod tests {
     // SQLITE_BUSY at once, without the busy handler, when it tries to
     // upgrade; move_task reads the row before it writes, so it exercises
     // exactly that upgrade.
-    // Given: a file database with two root tasks, and a second connection
-    //        holding a write transaction
-    // When: move_task runs on another thread, and the second connection
-    //       commits while it is waiting
-    // Then: move_task succeeds after the lock is released and the two
-    //       tasks have swapped places
+    // Given: a file database with root tasks "first" and "second", and a
+    //        second connection holding a write transaction
+    // When: move_task("first", Down) runs on another thread, and while it
+    //       waits the second connection inserts "middle" right after
+    //       "first" and commits
+    // Then: move_task was still waiting when the lock was released, then
+    //       succeeds, and swaps "first" with "middle" — the neighbour in
+    //       the state it waited for, not the one it would have read before
     #[test]
     fn write_waits_for_other_connection_instead_of_failing_busy() {
         let dir = tempfile::tempdir().unwrap();
@@ -1457,13 +1459,25 @@ mod tests {
         // Gives the writer time to start and block on the lock; if it has not
         // started yet, the test merely passes without exercising the wait.
         std::thread::sleep(std::time::Duration::from_millis(300));
-        other.execute_batch("COMMIT").unwrap();
+        let still_waiting = !writer.is_finished();
+        other
+            .execute_batch(
+                "UPDATE tasks SET display_order = 2 WHERE title = 'second';
+                 INSERT INTO tasks (parent_id, display_order, title, status_id, created_at, updated_at)
+                 VALUES (NULL, 1, 'middle', 1, '', '');
+                 COMMIT;",
+            )
+            .unwrap();
         let (db, result) = writer.join().unwrap();
 
+        assert!(
+            still_waiting,
+            "move_task returned before the lock was released"
+        );
         result.expect("move_task must wait for the lock, not fail busy");
         assert_eq!(
             titles_of(&db.list_children(None).unwrap()),
-            ["second", "first"]
+            ["middle", "first", "second"]
         );
     }
 
@@ -1658,17 +1672,111 @@ mod tests {
         assert!(err.is_busy(), "expected a busy error, got {err:?}");
     }
 
-    // Tests that ordinary failures are not mistaken for a busy database.
-    // Given: an in-memory database with no task 999
-    // When: rename_task is called on task 999
-    // Then: the TaskNotFound error reports is_busy() == false
+    // Tests that a sqlite failure other than a lock is not reported as busy.
+    // Given: an in-memory database without status 999
+    // When: create_task is called with status 999, which violates the
+    //       foreign key inside sqlite
+    // Then: the error is a sqlite error and is_busy() is false
     #[test]
-    fn non_busy_error_is_not_busy() {
+    fn sqlite_failure_other_than_busy_is_not_busy() {
         let db = Db::open_in_memory().unwrap();
 
-        let err = db.rename_task(999, "x").unwrap_err();
+        let err = db.create_task(None, "t", None, 999).unwrap_err();
 
+        assert!(matches!(err, Error::Sqlite(_)), "got {err:?}");
         assert!(!err.is_busy());
+    }
+
+    // Tests that a write that failed busy changed nothing and can be retried.
+    // Given: a file database with task "t", another connection holding a
+    //        write transaction, and the Db's busy timeout set to zero
+    // When: rename_task fails busy, the other connection commits, and the
+    //       rename is retried
+    // Then: the failed attempt left the title and the undo history alone,
+    //       the retry succeeds, and one undo reverts it back to "t"
+    #[test]
+    fn busy_write_changes_nothing_and_can_be_retried() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("stask.db");
+        let db = Db::open(&path).unwrap();
+        let task = db
+            .create_task(None, "t", None, default_status(&db))
+            .unwrap();
+        let other = Connection::open(&path).unwrap();
+        other.execute_batch("BEGIN IMMEDIATE").unwrap();
+        db.conn.busy_timeout(std::time::Duration::ZERO).unwrap();
+
+        let failed = db.rename_task(task.id, "renamed");
+        other.execute_batch("COMMIT").unwrap();
+        let title_after_failure = db.list_all().unwrap()[0].title.clone();
+        let retried = db.rename_task(task.id, "renamed");
+        let undone = db.undo().unwrap().expect("the retry was recorded");
+
+        assert!(failed.unwrap_err().is_busy());
+        assert_eq!(title_after_failure, "t");
+        retried.unwrap();
+        assert_eq!(undone.description, "rename \"t\" → \"renamed\"");
+        assert_eq!(db.list_all().unwrap()[0].title, "t");
+        assert_eq!(
+            db.undo().unwrap().map(|o| o.description),
+            Some("create \"t\"".to_string()),
+            "the failed attempt must not have added a step"
+        );
+    }
+
+    // Tests that an undo that fails busy keeps the step for a later retry.
+    // Given: a file database where "t" was renamed to "renamed", another
+    //        connection holding a write transaction, and the Db's busy
+    //        timeout set to zero
+    // When: undo fails busy, the other connection commits, and undo is
+    //       called again
+    // Then: the second undo reverts the rename, so no history was lost
+    #[test]
+    fn busy_undo_keeps_the_step() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("stask.db");
+        let db = Db::open(&path).unwrap();
+        let task = db
+            .create_task(None, "t", None, default_status(&db))
+            .unwrap();
+        db.rename_task(task.id, "renamed").unwrap();
+        let other = Connection::open(&path).unwrap();
+        other.execute_batch("BEGIN IMMEDIATE").unwrap();
+        db.conn.busy_timeout(std::time::Duration::ZERO).unwrap();
+
+        let failed = db.undo();
+        other.execute_batch("COMMIT").unwrap();
+        let retried = db.undo().unwrap().expect("the step must still be there");
+
+        assert!(failed.unwrap_err().is_busy());
+        assert_eq!(retried.description, "rename \"t\" → \"renamed\"");
+        assert_eq!(db.list_all().unwrap()[0].title, "t");
+    }
+
+    // Tests that load_all does not keep its read snapshot open afterwards.
+    // A leaked read transaction would pin this connection to old data and
+    // the TUI would never see other processes' changes.
+    // Given: two Db handles on the same file database, the first having
+    //        already called load_all
+    // When: the second handle creates a task, and the first calls load_all
+    //       again and then writes
+    // Then: the new task is in the second snapshot and the write succeeds
+    #[test]
+    fn load_all_sees_other_connections_later_commits() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("stask.db");
+        let db = Db::open(&path).unwrap();
+        let other = Db::open(&path).unwrap();
+        db.load_all().unwrap();
+
+        let created = other
+            .create_task(None, "from other", None, default_status(&other))
+            .unwrap();
+        let snapshot = db.load_all().unwrap();
+        let write = db.rename_task(created.id, "renamed");
+
+        assert!(snapshot.tasks.iter().any(|t| t.id == created.id));
+        write.unwrap();
     }
 
     // Tests that the rejection explains which schema version was found.
