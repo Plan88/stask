@@ -29,20 +29,34 @@ pub fn sort_from_key(key: char) -> Option<Sort> {
         .map(|(_, sort)| *sort)
 }
 
+/// Fixed one-key choices of the filter menu, listed before the per-status
+/// entries. With FILTER_KEYS_AFTER_STATUSES, the single source for both the
+/// menu display and the key resolution, so they can never drift apart.
+pub const FILTER_KEYS_BEFORE_STATUSES: [(char, Filter); 2] =
+    [('a', Filter::All), ('o', Filter::Open)];
+
+/// Fixed one-key choices listed after the per-status entries.
+/// `-` is fixed like the other filter keys; only the status menu's "none"
+/// key is configurable, because that menu already takes keymap commands.
+pub const FILTER_KEYS_AFTER_STATUSES: [(char, Filter); 2] =
+    [('-', Filter::NoStatus), ('!', Filter::Overdue)];
+
 /// Resolves a filter-menu key press: the fixed choices first, then one key
 /// per status (from the status definitions, like the status-select menu).
-/// The fixed keys win over a status that happens to use the same letter,
-/// matching the order the menu displays them in. None for unbound keys.
+/// The fixed keys win over a status that happens to use the same letter.
+/// None for unbound keys.
 pub fn filter_from_key(statuses: &[Status], key: char) -> Option<Filter> {
-    match key {
-        'a' => Some(Filter::All),
-        'o' => Some(Filter::Open),
-        '!' => Some(Filter::Overdue),
-        _ => statuses
-            .iter()
-            .find(|status| status.key == key)
-            .map(|status| Filter::Status(status.id)),
-    }
+    FILTER_KEYS_BEFORE_STATUSES
+        .iter()
+        .chain(&FILTER_KEYS_AFTER_STATUSES)
+        .find(|(k, _)| *k == key)
+        .map(|(_, filter)| *filter)
+        .or_else(|| {
+            statuses
+                .iter()
+                .find(|status| status.key == key)
+                .map(|status| Filter::Status(status.id))
+        })
 }
 
 /// Which part of the query view currently receives keys.
@@ -114,6 +128,7 @@ pub fn filter_name(filter: Filter, statuses: &[Status]) -> String {
         Filter::Open => "open".to_string(),
         Filter::All => "all".to_string(),
         Filter::Overdue => "overdue".to_string(),
+        Filter::NoStatus => "none".to_string(),
         Filter::Status(status_id) => statuses
             .iter()
             .find(|s| s.id == status_id)
@@ -151,6 +166,7 @@ pub fn result_item(
     task: &Task,
     statuses: &[Status],
     all_tasks: &[Task],
+    rollup: &engine::Rollup,
     search_text: &str,
     today: &str,
 ) -> Vec<Line<'static>> {
@@ -160,7 +176,7 @@ pub fn result_item(
     // The tree row already renders title/status/due correctly; reusing it
     // keeps the two views from drifting apart. Its spans borrow from the
     // task, so they are copied into owned spans here.
-    let tree_line = crate::render::task_line(String::new(), task, statuses, today);
+    let tree_line = crate::render::task_line(String::new(), task, statuses, rollup, today);
     let mut spans: Vec<Span<'static>> = tree_line
         .spans
         .into_iter()
@@ -399,7 +415,7 @@ mod tests {
     const TODAY: &str = "2026-09-13";
 
     fn seeded_statuses() -> Vec<Status> {
-        Db::open_in_memory().unwrap().list_statuses().unwrap()
+        Db::open_in_memory("test").unwrap().list_statuses().unwrap()
     }
 
     fn task_titled(id: i64, parent_id: Option<i64>, title: &str, status_id: i64) -> Task {
@@ -408,7 +424,7 @@ mod tests {
             parent_id,
             display_order: id,
             title: title.to_string(),
-            status_id,
+            status_id: Some(status_id),
             due: None,
             note: String::new(),
             created_at: String::new(),
@@ -451,7 +467,7 @@ mod tests {
     // Tests the filter-menu key resolution.
     // Given: the seeded statuses (keys t/r/d/x/c)
     // When: the fixed keys, a status key and an unbound key are resolved
-    // Then: a/o/! map to their fixed filters, a status key maps to a status
+    // Then: a/o/-/! map to their fixed filters, a status key maps to a status
     //       filter, and an unbound key maps to None
     #[test]
     fn filter_from_key_resolves_fixed_and_status_keys() {
@@ -462,6 +478,7 @@ mod tests {
         assert_eq!(filter_from_key(&statuses, 'o'), Some(Filter::Open));
         assert_eq!(filter_from_key(&statuses, '!'), Some(Filter::Overdue));
         assert_eq!(filter_from_key(&statuses, 'd'), Some(Filter::Status(doing)));
+        assert_eq!(filter_from_key(&statuses, '-'), Some(Filter::NoStatus));
         assert_eq!(filter_from_key(&statuses, 'z'), None);
     }
 
@@ -527,7 +544,7 @@ mod tests {
             parent_id: None,
             display_order: 0,
             title: "t".to_string(),
-            status_id: 1,
+            status_id: Some(1),
             due: None,
             note: String::new(),
             created_at: String::new(),
@@ -568,6 +585,43 @@ mod tests {
         assert_eq!(header, "search: 設計 | sort: due | filter: open");
     }
 
+    // Tests that a category found by a search shows its progress, as in
+    // the tree.
+    // Given: category "work" (no status) with a done and a todo child
+    // When: the result item for "work" is built
+    // Then: its first line is the title followed by " 1/2"
+    #[test]
+    fn result_item_shows_progress_for_a_category() {
+        let statuses = seeded_statuses();
+        let done = statuses.iter().find(|s| s.label == "Done").unwrap().id;
+        let todo = statuses.iter().find(|s| s.label == "Todo").unwrap().id;
+        let category = Task {
+            status_id: None,
+            ..task_titled(1, None, "work", todo)
+        };
+        let all = vec![
+            category.clone(),
+            task_titled(2, Some(1), "a", done),
+            task_titled(3, Some(1), "b", todo),
+        ];
+
+        let lines = result_item(
+            &category,
+            &statuses,
+            &all,
+            &engine::Rollup::compute(&all, &statuses),
+            "work",
+            TODAY,
+        );
+
+        let contents: Vec<String> = lines[0]
+            .spans
+            .iter()
+            .map(|s| s.content.to_string())
+            .collect();
+        assert_eq!(contents, ["", "work", " 1/2"]);
+    }
+
     // Tests the first line of a result for a nested task.
     // Given: a chain work > design with the result task "design" on the
     //        seeded "Doing" status, searched with text matching nothing in
@@ -583,7 +637,14 @@ mod tests {
         let task = task_titled(2, Some(1), "design", doing);
         let all = vec![parent, task.clone()];
 
-        let lines = result_item(&task, &statuses, &all, "design", TODAY);
+        let lines = result_item(
+            &task,
+            &statuses,
+            &all,
+            &engine::Rollup::compute(&all, &statuses),
+            "design",
+            TODAY,
+        );
 
         assert_eq!(lines.len(), 1, "no note hit, so no snippet line");
         let contents: Vec<String> = lines[0]
@@ -606,7 +667,14 @@ mod tests {
         let task = task_titled(1, None, "design", statuses[0].id);
         let all = vec![task.clone()];
 
-        let lines = result_item(&task, &statuses, &all, "", TODAY);
+        let lines = result_item(
+            &task,
+            &statuses,
+            &all,
+            &engine::Rollup::compute(&all, &statuses),
+            "",
+            TODAY,
+        );
 
         let contents: Vec<String> = lines[0]
             .spans
@@ -629,7 +697,14 @@ mod tests {
         task.note = "memo\nJWT の設計を検討".to_string();
         let all = vec![task.clone()];
 
-        let lines = result_item(&task, &statuses, &all, "設計", TODAY);
+        let lines = result_item(
+            &task,
+            &statuses,
+            &all,
+            &engine::Rollup::compute(&all, &statuses),
+            "設計",
+            TODAY,
+        );
 
         assert_eq!(lines.len(), 2);
         let snippet = &lines[1];
@@ -658,7 +733,14 @@ mod tests {
         task.note = "unrelated memo".to_string();
         let all = vec![task.clone()];
 
-        let lines = result_item(&task, &statuses, &all, "設計", TODAY);
+        let lines = result_item(
+            &task,
+            &statuses,
+            &all,
+            &engine::Rollup::compute(&all, &statuses),
+            "設計",
+            TODAY,
+        );
 
         assert_eq!(lines.len(), 1);
     }

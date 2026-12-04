@@ -1,4 +1,4 @@
-use engine::{Status, StatusKind, Task};
+use engine::{Rollup, Status, Task};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use unicode_width::UnicodeWidthStr;
@@ -9,32 +9,38 @@ use crate::status_manage::Column;
 /// Builds one tree row: tree prefix, title, the status as ` [label]` in the
 /// status color, then the due date if one is set. A status id missing from
 /// the list renders as the raw id in dark gray, keeping it visible instead
-/// of hiding the data. `today` (as `YYYY-MM-DD`) is passed in so rendering
-/// stays a pure function of its inputs.
+/// of hiding the data. A task without a status (a category) shows its
+/// progress as ` done/total` instead, or nothing when there is nothing to
+/// count. `today` (as `YYYY-MM-DD`) is passed in so rendering stays a pure
+/// function of its inputs.
 pub fn task_line<'a>(
     prefix: String,
     task: &'a Task,
     statuses: &'a [Status],
+    rollup: &Rollup,
     today: &str,
 ) -> Line<'a> {
-    let status = statuses.iter().find(|s| s.id == task.status_id);
-    let (status_text, status_color) = match status {
-        Some(status) => (status.label.clone(), parse_color(&status.color)),
-        None => (task.status_id.to_string(), Color::DarkGray),
-    };
-    let mut spans = vec![
-        Span::raw(prefix),
-        Span::raw(task.title.as_str()),
-        Span::styled(
-            format!(" [{status_text}]"),
-            Style::default().fg(status_color),
-        ),
-    ];
+    let mut spans = vec![Span::raw(prefix), Span::raw(task.title.as_str())];
+    let gray = Style::default().fg(Color::DarkGray);
+    match task.status_id {
+        Some(status_id) => spans.push(match statuses.iter().find(|s| s.id == status_id) {
+            Some(status) => Span::styled(
+                format!(" [{}]", status.label),
+                Style::default().fg(parse_color(&status.color)),
+            ),
+            None => Span::styled(format!(" [{status_id}]"), gray),
+        }),
+        None => {
+            if let Some((done, total)) = rollup.progress(task.id) {
+                spans.push(Span::styled(format!(" {done}/{total}"), gray));
+            }
+        }
+    }
     if let Some(due) = &task.due {
         // Stored dates are canonical YYYY-MM-DD (enforced on write), so
         // plain string comparison is a correct date comparison. Only tasks
-        // that can still be worked on (open kind) count as overdue.
-        let overdue = due.as_str() < today && status.is_some_and(|s| s.kind == StatusKind::Open);
+        // that still need work count as overdue.
+        let overdue = due.as_str() < today && rollup.is_effectively_open(task.id);
         let style = if overdue {
             Style::default().fg(Color::Red)
         } else {
@@ -48,11 +54,18 @@ pub fn task_line<'a>(
 /// Builds the status-select candidate line straight from the status list,
 /// e.g. `t Todo  r Ready  d Doing`. The statuses are the single source
 /// of truth for these keys, so the display can never drift from what the
-/// keys actually do.
-pub fn status_menu_line(statuses: &[Status]) -> String {
-    statuses
-        .iter()
-        .map(|status| format!("{} {}", status.key, status.label))
+/// keys actually do. `none_key` is the key currently bound to clearing the
+/// status (from the keymap, for the same reason); it leads the line, as
+/// "none" leads the J/K cycle.
+pub fn status_menu_line(statuses: &[Status], none_key: Option<&str>) -> String {
+    none_key
+        .map(|key| format!("{key} none"))
+        .into_iter()
+        .chain(
+            statuses
+                .iter()
+                .map(|status| format!("{} {}", status.key, status.label)),
+        )
         .collect::<Vec<_>>()
         .join("  ")
 }
@@ -62,13 +75,19 @@ pub fn status_menu_line(statuses: &[Status]) -> String {
 /// status-select menu). The fixed keys win over a status that happens to
 /// use the same letter, matching how the menu resolves key presses.
 pub fn filter_menu_line(statuses: &[Status]) -> String {
-    let mut entries = vec!["a all".to_string(), "o open".to_string()];
+    use crate::query_view::{FILTER_KEYS_AFTER_STATUSES, FILTER_KEYS_BEFORE_STATUSES, filter_name};
+    let fixed = |keys: &[(char, engine::Filter)]| -> Vec<String> {
+        keys.iter()
+            .map(|(key, filter)| format!("{key} {}", filter_name(*filter, statuses)))
+            .collect()
+    };
+    let mut entries = fixed(&FILTER_KEYS_BEFORE_STATUSES);
     entries.extend(
         statuses
             .iter()
             .map(|status| format!("{} {}", status.key, status.label)),
     );
-    entries.push("! overdue".to_string());
+    entries.extend(fixed(&FILTER_KEYS_AFTER_STATUSES));
     entries.join("  ")
 }
 
@@ -190,7 +209,7 @@ mod tests {
     use ratatui::style::{Color, Style};
 
     fn seeded_statuses() -> Vec<Status> {
-        Db::open_in_memory().unwrap().list_statuses().unwrap()
+        Db::open_in_memory("test").unwrap().list_statuses().unwrap()
     }
 
     /// A fixed "today" for the due-date tests, so they never depend on the
@@ -203,12 +222,112 @@ mod tests {
             parent_id: None,
             display_order: 0,
             title: "design".to_string(),
-            status_id,
+            status_id: Some(status_id),
             due: None,
             note: String::new(),
             created_at: String::new(),
             updated_at: String::new(),
         }
+    }
+
+    fn rollup_of(tasks: &[&Task], statuses: &[Status]) -> Rollup {
+        let tasks: Vec<Task> = tasks.iter().map(|&t| t.clone()).collect();
+        Rollup::compute(&tasks, statuses)
+    }
+
+    /// A task under `parent_id` (None: a root) with the given status.
+    fn child(id: i64, parent_id: Option<i64>, status_id: Option<i64>) -> Task {
+        Task {
+            id,
+            parent_id,
+            title: format!("t{id}"),
+            status_id,
+            ..task_with_status(1)
+        }
+    }
+
+    // Tests that a category (no status) shows its progress instead of a
+    // status label.
+    // Given: category "t1" with two done children and one todo child
+    // When: its row line is built
+    // Then: the line is the title followed by a dark gray " 2/3"
+    #[test]
+    fn task_line_shows_progress_for_a_category() {
+        let statuses = seeded_statuses();
+        let done = Some(status_id_by_label(&statuses, "Done"));
+        let todo = Some(status_id_by_label(&statuses, "Todo"));
+        let category = child(1, None, None);
+        let children = [
+            child(11, Some(1), done),
+            child(12, Some(1), done),
+            child(13, Some(1), todo),
+        ];
+        let all: Vec<&Task> = std::iter::once(&category).chain(&children).collect();
+
+        let line = task_line(
+            String::new(),
+            &category,
+            &statuses,
+            &rollup_of(&all, &statuses),
+            TODAY,
+        );
+
+        let contents: Vec<String> = line.spans.iter().map(|s| s.content.to_string()).collect();
+        assert_eq!(contents, ["", "t1", " 2/3"]);
+        assert_eq!(line.spans[2].style.fg, Some(Color::DarkGray));
+    }
+
+    // Tests a category with nothing to count.
+    // Given: a childless category, and a category whose only child is
+    //        cancelled
+    // When: their row lines are built
+    // Then: each shows just its title, with no status and no progress
+    #[test]
+    fn task_line_shows_nothing_for_a_category_without_progress() {
+        let statuses = seeded_statuses();
+        let cancelled = Some(status_id_by_label(&statuses, "Cancelled"));
+        let empty = child(1, None, None);
+        let only_cancelled = child(2, None, None);
+        let gone = child(21, Some(2), cancelled);
+        let rollup = rollup_of(&[&empty, &only_cancelled, &gone], &statuses);
+
+        for category in [&empty, &only_cancelled] {
+            let line = task_line(String::new(), category, &statuses, &rollup, TODAY);
+            let contents: Vec<String> = line.spans.iter().map(|s| s.content.to_string()).collect();
+            assert_eq!(contents, ["".to_string(), category.title.clone()]);
+        }
+    }
+
+    // Tests the overdue highlight on categories, which follows effective
+    // openness.
+    // Given: two categories due before today, one over a todo child and one
+    //        over a done child
+    // When: their row lines are built
+    // Then: only the one with open work left has a red due date
+    #[test]
+    fn task_line_reddens_an_overdue_category_only_while_open() {
+        let statuses = seeded_statuses();
+        let todo = Some(status_id_by_label(&statuses, "Todo"));
+        let done = Some(status_id_by_label(&statuses, "Done"));
+        let mut open = child(1, None, None);
+        open.due = Some("2026-09-11".to_string());
+        let mut closed = child(2, None, None);
+        closed.due = Some("2026-09-11".to_string());
+        let (open_child, closed_child) = (child(11, Some(1), todo), child(21, Some(2), done));
+        let rollup = rollup_of(&[&open, &closed, &open_child, &closed_child], &statuses);
+
+        let red = |task: &Task| {
+            task_line(String::new(), task, &statuses, &rollup, TODAY)
+                .spans
+                .last()
+                .unwrap()
+                .style
+                .fg
+                == Some(Color::Red)
+        };
+
+        assert!(red(&open));
+        assert!(!red(&closed));
     }
 
     fn status_id_by_label(statuses: &[Status], label: &str) -> i64 {
@@ -227,7 +346,13 @@ mod tests {
         let doing = statuses.iter().find(|s| s.label == "Doing").unwrap();
         let task = task_with_status(doing.id);
 
-        let line = task_line("▸ ".to_string(), &task, &statuses, TODAY);
+        let line = task_line(
+            "▸ ".to_string(),
+            &task,
+            &statuses,
+            &rollup_of(&[&task], &statuses),
+            TODAY,
+        );
 
         let contents: Vec<String> = line.spans.iter().map(|s| s.content.to_string()).collect();
         assert_eq!(contents, ["▸ ", "design", " [Doing]"]);
@@ -247,7 +372,13 @@ mod tests {
         let mut task = task_with_status(status_id_by_label(&statuses, "Doing"));
         task.due = Some("2026-09-15".to_string());
 
-        let line = task_line(String::new(), &task, &statuses, TODAY);
+        let line = task_line(
+            String::new(),
+            &task,
+            &statuses,
+            &rollup_of(&[&task], &statuses),
+            TODAY,
+        );
 
         let due_span = line.spans.last().unwrap();
         assert_eq!(due_span.content, " 2026-09-15");
@@ -264,7 +395,13 @@ mod tests {
         let statuses = seeded_statuses();
         let task = task_with_status(status_id_by_label(&statuses, "Doing"));
 
-        let line = task_line(String::new(), &task, &statuses, TODAY);
+        let line = task_line(
+            String::new(),
+            &task,
+            &statuses,
+            &rollup_of(&[&task], &statuses),
+            TODAY,
+        );
 
         let contents: Vec<String> = line.spans.iter().map(|s| s.content.to_string()).collect();
         assert_eq!(contents, ["", "design", " [Doing]"]);
@@ -282,7 +419,13 @@ mod tests {
         let mut task = task_with_status(status_id_by_label(&statuses, "Doing"));
         task.due = Some("2026-09-11".to_string());
 
-        let line = task_line(String::new(), &task, &statuses, TODAY);
+        let line = task_line(
+            String::new(),
+            &task,
+            &statuses,
+            &rollup_of(&[&task], &statuses),
+            TODAY,
+        );
 
         let due_span = line.spans.last().unwrap();
         assert_eq!(due_span.content, " 2026-09-11");
@@ -301,7 +444,13 @@ mod tests {
         let mut task = task_with_status(status_id_by_label(&statuses, "Done"));
         task.due = Some("2026-09-11".to_string());
 
-        let line = task_line(String::new(), &task, &statuses, TODAY);
+        let line = task_line(
+            String::new(),
+            &task,
+            &statuses,
+            &rollup_of(&[&task], &statuses),
+            TODAY,
+        );
 
         let due_span = line.spans.last().unwrap();
         assert_eq!(due_span.content, " 2026-09-11");
@@ -318,16 +467,32 @@ mod tests {
     fn status_menu_line_lists_key_and_label_per_status() {
         let statuses = seeded_statuses();
 
-        let line = status_menu_line(&statuses);
+        let line = status_menu_line(&statuses, None);
 
         assert_eq!(line, "t Todo  r Ready  d Doing  x Done  c Cancelled");
+    }
+
+    // Tests that the "none" choice leads the status menu under its key.
+    // Given: the five seeded statuses, and "none" bound to "-" or to "n"
+    // When: the menu line is built
+    // Then: it starts with "<key> none", the place "none" takes in the
+    //       J/K cycle, followed by the statuses
+    #[test]
+    fn status_menu_line_leads_with_the_none_key() {
+        let statuses = seeded_statuses();
+
+        assert_eq!(
+            status_menu_line(&statuses, Some("-")),
+            "- none  t Todo  r Ready  d Doing  x Done  c Cancelled"
+        );
+        assert!(status_menu_line(&statuses, Some("n")).starts_with("n none  t Todo"));
     }
 
     // Tests the filter-menu candidate line.
     // Given: the five seeded statuses
     // When: the filter menu line is built
-    // Then: it lists all/open, one "<key> <label>" entry per status, and
-    //       the overdue choice, in that order
+    // Then: it lists all/open, one "<key> <label>" entry per status, then
+    //       the no-status and overdue choices, in that order
     #[test]
     fn filter_menu_line_lists_fixed_choices_and_statuses() {
         let statuses = seeded_statuses();
@@ -336,7 +501,7 @@ mod tests {
 
         assert_eq!(
             line,
-            "a all  o open  t Todo  r Ready  d Doing  x Done  c Cancelled  ! overdue"
+            "a all  o open  t Todo  r Ready  d Doing  x Done  c Cancelled  - none  ! overdue"
         );
     }
 
@@ -376,6 +541,10 @@ mod tests {
             tree_header(Some("work".to_string()), Filter::Open, &statuses),
             Some("work | filter: open".to_string())
         );
+        assert_eq!(
+            tree_header(None, Filter::NoStatus, &statuses),
+            Some("filter: none".to_string())
+        );
     }
 
     // Tests rendering a row whose status id is not in the status list.
@@ -389,7 +558,13 @@ mod tests {
         let statuses = seeded_statuses();
         let task = task_with_status(999);
 
-        let line = task_line(String::new(), &task, &statuses, TODAY);
+        let line = task_line(
+            String::new(),
+            &task,
+            &statuses,
+            &rollup_of(&[&task], &statuses),
+            TODAY,
+        );
 
         let contents: Vec<String> = line.spans.iter().map(|s| s.content.to_string()).collect();
         assert_eq!(contents, ["", "design", " [999]"]);

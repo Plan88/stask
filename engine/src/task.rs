@@ -6,13 +6,37 @@ pub enum TaskMove {
     Down,
 }
 
+/// Where a task goes when it is created, moved or pasted.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Placement {
+    /// At the end of `parent`'s children (`None`: the root level).
+    Tail { parent: Option<i64> },
+    /// Right after this sibling, under the sibling's parent. The parent is
+    /// read from the sibling when the write happens, so the task always
+    /// lands next to it even if another process moved it meanwhile.
+    After(i64),
+}
+
+/// One task of a tree created in one step (`Db::create_tree`). The tree is
+/// a flat list: `parent` is the index of an earlier entry, or None for a
+/// task placed at the tree's placement.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NewTask {
+    pub parent: Option<usize>,
+    pub title: String,
+    pub note: String,
+    /// None makes a category.
+    pub status_id: Option<i64>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Task {
     pub id: i64,
     pub parent_id: Option<i64>,
     pub display_order: i64,
     pub title: String,
-    pub status_id: i64,
+    /// None for a plain category: a task that only groups its children.
+    pub status_id: Option<i64>,
     pub due: Option<String>,
     pub note: String,
     pub created_at: String,
@@ -37,10 +61,16 @@ impl TaskSnapshot {
     /// for one task or `"a" (3 tasks)` for a subtree.
     pub fn summary(&self) -> String {
         let title = self.nodes.first().map_or("", |root| root.title.as_str());
-        match self.nodes.len() {
-            0 | 1 => format!("\"{title}\""),
-            count => format!("\"{title}\" ({count} tasks)"),
-        }
+        tree_summary(title, self.nodes.len())
+    }
+}
+
+/// Names a group of tasks by its first title, e.g. `"a"` for one task or
+/// `"a" (3 tasks)`.
+pub(crate) fn tree_summary(first_title: &str, count: usize) -> String {
+    match count {
+        0 | 1 => format!("\"{first_title}\""),
+        count => format!("\"{first_title}\" ({count} tasks)"),
     }
 }
 
@@ -52,6 +82,10 @@ pub(crate) struct SnapshotNode {
     pub(crate) parent: Option<usize>,
     pub(crate) title: String,
     pub(crate) note: String,
+    /// Whether the original had a status. Only "no status" is kept on
+    /// paste: a copy of a category stays a category, while every other
+    /// copy starts over with the status given to paste.
+    pub(crate) had_status: bool,
 }
 
 #[cfg(test)]
@@ -63,6 +97,7 @@ mod tests {
             parent,
             title: title.to_string(),
             note: String::new(),
+            had_status: true,
         }
     }
 

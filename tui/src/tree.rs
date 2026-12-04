@@ -1,6 +1,6 @@
 use std::collections::HashSet;
 
-use engine::{Filter, Status, Task};
+use engine::{Filter, Placement, Status, Task};
 
 /// One visible line of the tree view, referring back into the task slice
 /// the view was built from.
@@ -84,9 +84,10 @@ pub fn filter_visible_ids(
     if filter == Filter::All {
         return None;
     }
+    let rollup = engine::Rollup::compute(tasks, statuses);
     let mut visible: HashSet<i64> = tasks
         .iter()
-        .filter(|task| task_matches_filter(task, statuses, filter, today))
+        .filter(|task| rollup.matches(task, filter, today))
         .map(|task| task.id)
         .collect();
     let parent_of: std::collections::HashMap<i64, Option<i64>> =
@@ -108,37 +109,6 @@ pub fn filter_visible_ids(
     Some(visible)
 }
 
-/// Whether a task itself satisfies `filter`. A status id matching no
-/// definition (possible only through outside edits of the database file) is
-/// treated as open so broken data stays visible instead of vanishing.
-fn task_matches_filter(task: &Task, statuses: &[Status], filter: Filter, today: &str) -> bool {
-    let kind = statuses
-        .iter()
-        .find(|s| s.id == task.status_id)
-        .map(|s| s.kind)
-        .unwrap_or(engine::StatusKind::Open);
-    match filter {
-        Filter::All => true,
-        Filter::Open => kind == engine::StatusKind::Open,
-        Filter::Status(status_id) => task.status_id == status_id,
-        // Stored dates are canonical YYYY-MM-DD (enforced on write), so
-        // plain string comparison is a correct date comparison.
-        Filter::Overdue => {
-            kind == engine::StatusKind::Open && task.due.as_deref().is_some_and(|due| due < today)
-        }
-    }
-}
-
-/// Where a task created from the current selection should go. Decided when
-/// input starts, so the submit path no longer cares which key opened it.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct CreateTarget {
-    pub parent_id: Option<i64>,
-    /// Insert right after this sibling display_order; None appends at the
-    /// tail of the sibling group.
-    pub after: Option<i64>,
-}
-
 /// Target for creating a sibling right below the selected row. With no
 /// visible row (empty view) the task goes to the tail under the zoom root,
 /// or to the root tail when not zoomed.
@@ -147,19 +117,10 @@ pub fn sibling_target(
     rows: &[Row],
     selected: usize,
     zoom_root: Option<i64>,
-) -> CreateTarget {
+) -> Placement {
     match rows.get(selected) {
-        Some(row) => {
-            let task = &tasks[row.task_index];
-            CreateTarget {
-                parent_id: task.parent_id,
-                after: Some(task.display_order),
-            }
-        }
-        None => CreateTarget {
-            parent_id: zoom_root,
-            after: None,
-        },
+        Some(row) => Placement::After(tasks[row.task_index].id),
+        None => Placement::Tail { parent: zoom_root },
     }
 }
 
@@ -171,23 +132,13 @@ pub fn child_target(
     rows: &[Row],
     selected: usize,
     zoom_root: Option<i64>,
-) -> CreateTarget {
-    CreateTarget {
-        parent_id: rows
+) -> Placement {
+    Placement::Tail {
+        parent: rows
             .get(selected)
             .map(|row| tasks[row.task_index].id)
             .or(zoom_root),
-        after: None,
     }
-}
-
-/// Where a re-parented task should be attached.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct ReparentTarget {
-    pub new_parent: Option<i64>,
-    /// Land right after this sibling display_order; None appends at the
-    /// tail of the new sibling group.
-    pub after: Option<i64>,
 }
 
 /// New parent for indenting `task_id`: its preceding sibling by
@@ -204,21 +155,13 @@ pub fn indent_new_parent(tasks: &[Task], task_id: i64) -> Option<i64> {
 /// Target for outdenting `task_id`: it becomes its parent's next sibling.
 /// None when the task is already at the root level, or when its parent is
 /// the zoom root (outdenting would move it outside the zoomed view).
-pub fn outdent_target(
-    tasks: &[Task],
-    task_id: i64,
-    zoom_root: Option<i64>,
-) -> Option<ReparentTarget> {
+pub fn outdent_target(tasks: &[Task], task_id: i64, zoom_root: Option<i64>) -> Option<Placement> {
     let task = tasks.iter().find(|t| t.id == task_id)?;
     let parent_id = task.parent_id?;
     if zoom_root == Some(parent_id) {
         return None;
     }
-    let parent = tasks.iter().find(|t| t.id == parent_id)?;
-    Some(ReparentTarget {
-        new_parent: parent.parent_id,
-        after: Some(parent.display_order),
-    })
+    Some(Placement::After(parent_id))
 }
 
 /// Which task the cursor should land on after `deleted_id`'s subtree is
@@ -295,7 +238,7 @@ mod tests {
             parent_id,
             display_order,
             title: format!("task {id}"),
-            status_id: 1,
+            status_id: Some(1),
             due: None,
             note: String::new(),
             created_at: String::new(),
@@ -400,7 +343,7 @@ mod tests {
     // Given: root 1 expanded with children 11 (order 0) and 12 (order 1),
     //        and the row for child 11 selected
     // When: the sibling target is computed
-    // Then: the new task goes under parent 1, right after display_order 0
+    // Then: the new task goes right after task 11 (under its parent)
     #[test]
     fn sibling_target_uses_selected_rows_parent_and_order() {
         let tasks = vec![task(1, None, 0), task(11, Some(1), 0), task(12, Some(1), 1)];
@@ -412,13 +355,7 @@ mod tests {
 
         let target = sibling_target(&tasks, &rows, selected, None);
 
-        assert_eq!(
-            target,
-            CreateTarget {
-                parent_id: Some(1),
-                after: Some(0),
-            }
-        );
+        assert_eq!(target, Placement::After(11));
     }
 
     // Tests sibling creation targeting with no rows to select.
@@ -429,13 +366,7 @@ mod tests {
     fn sibling_target_on_empty_list_appends_at_root() {
         let target = sibling_target(&[], &[], 0, None);
 
-        assert_eq!(
-            target,
-            CreateTarget {
-                parent_id: None,
-                after: None,
-            }
-        );
+        assert_eq!(target, Placement::Tail { parent: None });
     }
 
     // Tests child creation targeting.
@@ -443,7 +374,7 @@ mod tests {
     //        child
     // When: the child target is computed
     // Then: the new task goes under task 2, appended at the tail of its
-    //       children (after = None)
+    //       children
     #[test]
     fn child_target_appends_under_selected_task() {
         let tasks = vec![task(1, None, 0), task(2, None, 1), task(21, Some(2), 0)];
@@ -455,13 +386,7 @@ mod tests {
 
         let target = child_target(&tasks, &rows, selected, None);
 
-        assert_eq!(
-            target,
-            CreateTarget {
-                parent_id: Some(2),
-                after: None,
-            }
-        );
+        assert_eq!(target, Placement::Tail { parent: Some(2) });
     }
 
     // Tests child creation targeting with no rows to select.
@@ -472,13 +397,7 @@ mod tests {
     fn child_target_on_empty_list_appends_at_root() {
         let target = child_target(&[], &[], 0, None);
 
-        assert_eq!(
-            target,
-            CreateTarget {
-                parent_id: None,
-                after: None,
-            }
-        );
+        assert_eq!(target, Placement::Tail { parent: None });
     }
 
     // Tests the marker and indentation of row prefixes.
@@ -507,13 +426,7 @@ mod tests {
 
         let target = sibling_target(&tasks, &rows, 0, Some(1));
 
-        assert_eq!(
-            target,
-            CreateTarget {
-                parent_id: Some(1),
-                after: None,
-            }
-        );
+        assert_eq!(target, Placement::Tail { parent: Some(1) });
     }
 
     // Tests child creation targeting inside a zoomed, empty subtree.
@@ -527,13 +440,7 @@ mod tests {
 
         let target = child_target(&tasks, &rows, 0, Some(1));
 
-        assert_eq!(
-            target,
-            CreateTarget {
-                parent_id: Some(1),
-                after: None,
-            }
-        );
+        assert_eq!(target, Placement::Tail { parent: Some(1) });
     }
 
     // Tests that zooming shows only the zoomed subtree with depth reset.
@@ -684,13 +591,7 @@ mod tests {
 
         let target = outdent_target(&tasks, 111, None);
 
-        assert_eq!(
-            target,
-            Some(ReparentTarget {
-                new_parent: Some(1),
-                after: Some(0),
-            })
-        );
+        assert_eq!(target, Some(Placement::After(11)));
     }
 
     // Tests outdent targeting to the root level.
@@ -703,13 +604,7 @@ mod tests {
 
         let target = outdent_target(&tasks, 21, None);
 
-        assert_eq!(
-            target,
-            Some(ReparentTarget {
-                new_parent: None,
-                after: Some(1),
-            })
-        );
+        assert_eq!(target, Some(Placement::After(2)));
     }
 
     // Tests that a root-level task cannot be outdented.
@@ -740,10 +635,7 @@ mod tests {
         assert_eq!(outdent_target(&tasks, 11, Some(1)), None);
         assert_eq!(
             outdent_target(&tasks, 111, Some(1)),
-            Some(ReparentTarget {
-                new_parent: Some(1),
-                after: Some(0),
-            })
+            Some(Placement::After(11))
         );
     }
 
@@ -864,7 +756,7 @@ mod tests {
 
     fn task_with_status(id: i64, parent_id: Option<i64>, status_id: i64) -> Task {
         Task {
-            status_id,
+            status_id: Some(status_id),
             ..task(id, parent_id, id)
         }
     }
@@ -915,6 +807,34 @@ mod tests {
         let ids = filter_visible_ids(&tasks, &open_and_done(), Filter::Open, TODAY).unwrap();
 
         assert_eq!(ids, HashSet::from([1, 11]));
+    }
+
+    // Tests the Open filter on categories (tasks without a status), which
+    // are judged by their direct children.
+    // Given: category 1 whose only child is done; category 2 with a todo
+    //        child; category 3 over done task 31 over todo subtask 311
+    // When: the visible ids for Filter::Open are computed
+    // Then: category 1 and its done child are hidden; category 2 and its
+    //       child show; 3 and 31 show only as ancestors of the todo 311
+    #[test]
+    fn filter_visible_ids_open_judges_categories_by_their_children() {
+        let category = |id, parent_id| Task {
+            status_id: None,
+            ..task(id, parent_id, id)
+        };
+        let tasks = vec![
+            category(1, None),
+            task_with_status(11, Some(1), 2),
+            category(2, None),
+            task_with_status(21, Some(2), 1),
+            category(3, None),
+            task_with_status(31, Some(3), 2),
+            task_with_status(311, Some(31), 1),
+        ];
+
+        let ids = filter_visible_ids(&tasks, &open_and_done(), Filter::Open, TODAY).unwrap();
+
+        assert_eq!(ids, HashSet::from([2, 21, 3, 31, 311]));
     }
 
     // Tests that a task with an undefined status id stays visible.
