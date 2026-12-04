@@ -860,13 +860,13 @@ impl App {
             return Ok(());
         };
         let task = &self.tasks[row.task_index];
-        let Some(status_id) = task.status_id.and_then(|current| {
-            status_cycle::adjacent_status_id(&self.statuses, current, direction)
-        }) else {
+        let Some(status_id) =
+            status_cycle::adjacent_status_id(&self.statuses, task.status_id, direction)
+        else {
             return Ok(());
         };
         let task_id = task.id;
-        db.set_status(task_id, Some(status_id))?;
+        db.set_status(task_id, status_id)?;
         self.reload(db)?;
         self.select_task(task_id);
         Ok(())
@@ -2490,10 +2490,11 @@ mod tests {
     // Given: a database task already on the last status in display order
     //        (cancelled kind, so the view filter is widened to All to keep
     //        the task's row selectable)
-    // When: Shift+j ("J") is pressed
-    // Then: the task wraps to the first status in display order
+    // When: Shift+j ("J") is pressed twice
+    // Then: the first press clears the status ("none" sits before the first
+    //       status), and the second wraps on to the first status
     #[test]
-    fn shift_j_from_last_status_wraps_to_first() {
+    fn shift_j_from_last_status_passes_none_then_wraps_to_first() {
         let db = Db::open_in_memory("test").unwrap();
         let target = db
             .create_task(tail(None), "t", Some(default_status(&db)))
@@ -2506,7 +2507,10 @@ mod tests {
         app.rebuild_rows();
 
         app.handle_key(&db, key::Key::Char('J')).unwrap();
+        let after_first = db.list_all().unwrap()[0].status_id;
+        app.handle_key(&db, key::Key::Char('J')).unwrap();
 
+        assert_eq!(after_first, None);
         assert_eq!(db.list_all().unwrap()[0].status_id, Some(statuses[0].id));
     }
 

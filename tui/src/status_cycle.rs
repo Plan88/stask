@@ -7,22 +7,26 @@ pub enum Direction {
     Prev,
 }
 
-/// Returns the id of the status adjacent to `current_id` in `statuses`
-/// (which is already in display order), wrapping around at both ends.
-/// Returns None when `current_id` is not present: the view is then stale
-/// relative to the database, and writing a status picked from an
-/// inconsistent view could change data the user never asked to touch.
+/// Returns the status adjacent to `current` on the ring "none, then every
+/// status in display order" (`statuses` is already in display order),
+/// wrapping around at both ends. `Some(None)` means "no status".
+/// Returns None when `current` names a status not in the list: the view is
+/// then stale relative to the database, and writing a status picked from
+/// an inconsistent view could change data the user never asked to touch.
 pub fn adjacent_status_id(
     statuses: &[Status],
-    current_id: i64,
+    current: Option<i64>,
     direction: Direction,
-) -> Option<i64> {
-    let position = statuses.iter().position(|status| status.id == current_id)?;
+) -> Option<Option<i64>> {
+    let ring: Vec<Option<i64>> = std::iter::once(None)
+        .chain(statuses.iter().map(|status| Some(status.id)))
+        .collect();
+    let position = ring.iter().position(|&id| id == current)?;
     let adjacent = match direction {
-        Direction::Next => (position + 1) % statuses.len(),
-        Direction::Prev => (position + statuses.len() - 1) % statuses.len(),
+        Direction::Next => (position + 1) % ring.len(),
+        Direction::Prev => (position + ring.len() - 1) % ring.len(),
     };
-    Some(statuses[adjacent].id)
+    Some(ring[adjacent])
 }
 
 #[cfg(test)]
@@ -53,20 +57,45 @@ mod tests {
     #[test]
     fn next_from_middle_returns_following_status() {
         assert_eq!(
-            adjacent_status_id(&fixture(), 20, Direction::Next),
-            Some(30)
+            adjacent_status_id(&fixture(), Some(20), Direction::Next),
+            Some(Some(30))
         );
     }
 
-    // Tests forward wrap-around at the end of the list.
+    // Tests forward wrap-around at the end of the list, which passes
+    // through "none" before the first status.
     // Given: statuses [10, 20, 30] with current 30 (the last)
+    // When: asking for the next status
+    // Then: "none" is returned
+    #[test]
+    fn next_from_last_wraps_to_none() {
+        assert_eq!(
+            adjacent_status_id(&fixture(), Some(30), Direction::Next),
+            Some(None)
+        );
+    }
+
+    // Tests leaving "none" forwards.
+    // Given: statuses [10, 20, 30] and a task with no status
     // When: asking for the next status
     // Then: 10 (the first) is returned
     #[test]
-    fn next_from_last_wraps_to_first() {
+    fn next_from_none_returns_first_status() {
         assert_eq!(
-            adjacent_status_id(&fixture(), 30, Direction::Next),
-            Some(10)
+            adjacent_status_id(&fixture(), None, Direction::Next),
+            Some(Some(10))
+        );
+    }
+
+    // Tests leaving "none" backwards.
+    // Given: statuses [10, 20, 30] and a task with no status
+    // When: asking for the previous status
+    // Then: 30 (the last) is returned
+    #[test]
+    fn prev_from_none_returns_last_status() {
+        assert_eq!(
+            adjacent_status_id(&fixture(), None, Direction::Prev),
+            Some(Some(30))
         );
     }
 
@@ -77,20 +106,20 @@ mod tests {
     #[test]
     fn prev_from_middle_returns_preceding_status() {
         assert_eq!(
-            adjacent_status_id(&fixture(), 20, Direction::Prev),
-            Some(10)
+            adjacent_status_id(&fixture(), Some(20), Direction::Prev),
+            Some(Some(10))
         );
     }
 
-    // Tests backward wrap-around at the start of the list.
+    // Tests stepping back from the first status, which lands on "none".
     // Given: statuses [10, 20, 30] with current 10 (the first)
     // When: asking for the previous status
-    // Then: 30 (the last) is returned
+    // Then: "none" is returned
     #[test]
-    fn prev_from_first_wraps_to_last() {
+    fn prev_from_first_returns_none() {
         assert_eq!(
-            adjacent_status_id(&fixture(), 10, Direction::Prev),
-            Some(30)
+            adjacent_status_id(&fixture(), Some(10), Direction::Prev),
+            Some(None)
         );
     }
 
@@ -101,18 +130,27 @@ mod tests {
     //       that is out of sync with the database
     #[test]
     fn unknown_current_id_yields_none() {
-        assert_eq!(adjacent_status_id(&fixture(), 99, Direction::Next), None);
+        assert_eq!(
+            adjacent_status_id(&fixture(), Some(99), Direction::Next),
+            None
+        );
     }
 
-    // Tests cycling within a single-status list.
+    // Tests cycling with a single status: the ring is "none" and it.
     // Given: a single status 10
-    // When: asking for the next and the previous status
-    // Then: both return 10 itself (wrap-around on a one-element ring)
+    // When: asking for the next and the previous status from 10
+    // Then: both return "none"
     #[test]
-    fn single_status_cycles_to_itself() {
+    fn single_status_alternates_with_none() {
         let statuses = vec![status(10, 0)];
 
-        assert_eq!(adjacent_status_id(&statuses, 10, Direction::Next), Some(10));
-        assert_eq!(adjacent_status_id(&statuses, 10, Direction::Prev), Some(10));
+        assert_eq!(
+            adjacent_status_id(&statuses, Some(10), Direction::Next),
+            Some(None)
+        );
+        assert_eq!(
+            adjacent_status_id(&statuses, Some(10), Direction::Prev),
+            Some(None)
+        );
     }
 }
