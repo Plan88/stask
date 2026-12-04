@@ -98,6 +98,9 @@ impl Db {
         // happens to default it on, but we must not depend on that.
         conn.execute_batch("PRAGMA foreign_keys = ON")?;
         migrate(&conn)?;
+        // After migrate, so that refusing a newer schema leaves the file
+        // untouched.
+        enable_wal(&conn)?;
         create_undo_log(&conn)?;
         Ok(Self {
             conn,
@@ -1170,6 +1173,22 @@ fn undo_triggers_sql(table: &str, key: &str, columns: &[&str]) -> String {
     )
 }
 
+/// Switches the database to WAL so that readers (the TUI, an MCP server)
+/// never block on a writer. The mode is stored in the file, so it only has
+/// to succeed once: if another process holds the lock right now, opening
+/// carries on instead of failing. In-memory databases stay in "memory" mode.
+fn enable_wal(conn: &Connection) -> Result<(), Error> {
+    match conn.query_row("PRAGMA journal_mode = WAL", [], |row| {
+        row.get::<_, String>(0)
+    }) {
+        Ok(_) => Ok(()),
+        Err(err) => {
+            let err = Error::from(err);
+            if err.is_busy() { Ok(()) } else { Err(err) }
+        }
+    }
+}
+
 /// Newest `PRAGMA user_version` this code can read and write.
 const SCHEMA_VERSION: i64 = 1;
 
@@ -1322,6 +1341,25 @@ mod tests {
         assert_eq!(version, 2);
         assert_eq!(count_rows(&conn, "marker"), 1);
         assert_eq!(count_rows(&conn, "tasks"), 1);
+    }
+
+    // Tests that opening a file database switches it to WAL mode.
+    // Given: a fresh file database path
+    // When: Db::open is called, and the file is then inspected through a
+    //       separate connection
+    // Then: the journal mode stored in the file is "wal"
+    #[test]
+    fn open_switches_file_database_to_wal() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("stask.db");
+        let _db = Db::open(&path).unwrap();
+
+        let conn = Connection::open(&path).unwrap();
+        let mode: String = conn
+            .query_row("PRAGMA journal_mode", [], |row| row.get(0))
+            .unwrap();
+
+        assert_eq!(mode, "wal");
     }
 
     // Tests that a write blocked by another connection's lock reports busy.
