@@ -86,6 +86,7 @@ pub mod id {
     pub const STATUS_NEXT: CommandId = "task.status_next";
     pub const STATUS_PREV: CommandId = "task.status_prev";
     pub const STATUS_CANCEL: CommandId = "status.cancel";
+    pub const STATUS_CLEAR: CommandId = "status.clear";
     pub const STATUS_MANAGE: CommandId = "status.manage";
     pub const MANAGE_ROW_NEXT: CommandId = "statuses.row_next";
     pub const MANAGE_ROW_PREV: CommandId = "statuses.row_prev";
@@ -422,12 +423,18 @@ pub const COMMANDS: &[Command] = &[
     },
     // The status keys themselves come from the status definitions in the
     // database, not the keymap; the footer for this context shows the
-    // generated candidate list, so only the cancel key lives here.
+    // generated candidate list, so only the fixed keys live here.
     Command {
         id: id::STATUS_CANCEL,
         label: "cancel",
         context: Context::StatusSelect,
         hint_priority: 21,
+    },
+    Command {
+        id: id::STATUS_CLEAR,
+        label: "none",
+        context: Context::StatusSelect,
+        hint_priority: 0,
     },
     Command {
         id: id::STATUS_MANAGE,

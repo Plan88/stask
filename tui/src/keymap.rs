@@ -306,6 +306,11 @@ impl Default for Keymap {
                     command::id::STATUS_CANCEL,
                 ),
                 bind(
+                    command::Context::StatusSelect,
+                    key::KeySeq::chars("-"),
+                    command::id::STATUS_CLEAR,
+                ),
+                bind(
                     command::Context::Tree,
                     key::KeySeq::chars("/"),
                     command::id::VIEW_SEARCH,
@@ -819,6 +824,23 @@ mod tests {
         assert_eq!(
             keymap.lookup(command::Context::Tree, key::KeySeq::chars("K").as_slice()),
             Lookup::Match(id::STATUS_PREV)
+        );
+    }
+
+    // Tests the key that clears a task's status in the status menu.
+    // Given: the default keymap
+    // When: looking up "-" in the StatusSelect context
+    // Then: it resolves to status-clear
+    #[test]
+    fn dash_clears_status_in_status_menu() {
+        let keymap = Keymap::default();
+
+        assert_eq!(
+            keymap.lookup(
+                command::Context::StatusSelect,
+                key::KeySeq::chars("-").as_slice()
+            ),
+            Lookup::Match(id::STATUS_CLEAR)
         );
     }
 
