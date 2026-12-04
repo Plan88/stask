@@ -3,8 +3,8 @@ use std::path::Path;
 use rusqlite::Connection;
 
 use crate::{
-    Error, Filter, Query, Sort, Status, StatusKind, StatusMove, Task, TaskMove, TaskSnapshot,
-    task::SnapshotNode,
+    Error, Filter, Placement, Query, Sort, Status, StatusKind, StatusMove, Task, TaskMove,
+    TaskSnapshot, task::SnapshotNode,
 };
 
 /// Runs inside the transaction `migrate` opens, so it has no BEGIN or
@@ -465,19 +465,17 @@ impl Db {
         }))
     }
 
-    /// Creates a task under `parent_id`. When `after` is given, the new task
-    /// is inserted right after that display_order; otherwise it is appended.
-    /// `status_id` must reference a row in `statuses` (FK-enforced).
+    /// Creates a task at `placement`. `status_id` must reference a row in
+    /// `statuses` (FK-enforced).
     pub fn create_task(
         &self,
-        parent_id: Option<i64>,
+        placement: Placement,
         title: &str,
-        after: Option<i64>,
         status_id: i64,
     ) -> Result<Task, Error> {
         self.with_action(|tx| {
             let now = now_timestamp();
-            let display_order = insert_position(tx, parent_id, after)?;
+            let (parent_id, display_order) = place(tx, placement, None)?;
             let id = insert_task(tx, parent_id, display_order, title, "", status_id, &now)?;
             let task = Task {
                 id,
@@ -855,15 +853,11 @@ impl Db {
     pub fn paste_subtree(
         &self,
         snapshot: &TaskSnapshot,
-        parent_id: Option<i64>,
-        after: Option<i64>,
+        placement: Placement,
         status_id: i64,
     ) -> Result<i64, Error> {
         self.with_action(|tx| {
             let now = now_timestamp();
-            if let Some(parent_id) = parent_id {
-                ensure_task_exists(tx, parent_id)?;
-            }
             let mut ids: Vec<i64> = Vec::with_capacity(snapshot.nodes.len());
             // Copies start a fresh sibling group, so each one simply takes
             // the next order within its parent: 0, 1, 2, ...
@@ -872,7 +866,7 @@ impl Db {
             // parent_id foreign key requires.
             for node in &snapshot.nodes {
                 let (node_parent, display_order) = match node.parent {
-                    None => (parent_id, insert_position(tx, parent_id, after)?),
+                    None => place(tx, placement, None)?,
                     Some(index) => {
                         let order = next_child_order[index];
                         next_child_order[index] += 1;
@@ -899,12 +893,10 @@ impl Db {
     /// Moves the task under `new_parent` (None = root level). Within the new
     /// sibling group it lands right after display_order `after`, or at the
     /// tail when `after` is None. The old sibling group is compacted.
-    pub fn reparent(
-        &self,
-        id: i64,
-        new_parent: Option<i64>,
-        after: Option<i64>,
-    ) -> Result<(), Error> {
+    pub fn reparent(&self, id: i64, placement: Placement) -> Result<(), Error> {
+        if placement == Placement::After(id) {
+            return Err(Error::InvalidPlacement(id));
+        }
         self.with_action(|tx| {
             let now = now_timestamp();
             let title = task_title(tx, id)?;
@@ -915,6 +907,10 @@ impl Db {
                     |row| Ok((row.get(0)?, row.get(1)?)),
                 )
                 .map_err(|e| task_not_found(e, id))?;
+            let new_parent = match placement {
+                Placement::Tail { parent } => parent,
+                Placement::After(sibling) => parent_of(tx, sibling)?,
+            };
             // Attaching a task inside its own subtree would detach that
             // subtree into a cycle unreachable from any root, so refuse up
             // front.
@@ -931,26 +927,9 @@ impl Db {
                  WHERE parent_id IS ?1 AND display_order > ?2",
                 rusqlite::params![old_parent, old_order],
             )?;
-            // The moving row is excluded below so its stale display_order can
-            // neither be shifted nor counted; it is overwritten at the end.
-            let new_order = match after {
-                Some(after) => {
-                    tx.execute(
-                        "UPDATE tasks SET display_order = display_order + 1
-                         WHERE parent_id IS ?1 AND display_order > ?2 AND id != ?3",
-                        rusqlite::params![new_parent, after, id],
-                    )?;
-                    after + 1
-                }
-                // MAX + 1 for the same reason as in insert_position: deletions
-                // leave gaps, so COUNT could collide with an existing order.
-                None => tx.query_row(
-                    "SELECT COALESCE(MAX(display_order) + 1, 0) FROM tasks
-                     WHERE parent_id IS ?1 AND id != ?2",
-                    rusqlite::params![new_parent, id],
-                    |row| row.get(0),
-                )?,
-            };
+            // After the old group is compacted, so a sibling in that same
+            // group is found at its new position.
+            let (_, new_order) = place(tx, placement, Some(id))?;
             tx.execute(
                 "UPDATE tasks SET parent_id = ?1, display_order = ?2, updated_at = ?3 WHERE id = ?4",
                 rusqlite::params![new_parent, new_order, now, id],
@@ -1170,32 +1149,53 @@ fn status_not_found(err: rusqlite::Error, id: i64) -> Error {
     }
 }
 
-/// The display_order a new task under `parent_id` takes: right after
-/// `after` (shifting the later siblings down to make room), or the tail of
-/// the group when `after` is None.
-fn insert_position(
+/// Resolves `placement` to the parent and display_order a task takes there,
+/// shifting later siblings down to make room. `moving` is a task being
+/// re-parented: its own stale row is neither shifted nor counted.
+fn place(
     conn: &Connection,
-    parent_id: Option<i64>,
-    after: Option<i64>,
-) -> Result<i64, Error> {
-    match after {
-        Some(after) => {
+    placement: Placement,
+    moving: Option<i64>,
+) -> Result<(Option<i64>, i64), Error> {
+    match placement {
+        Placement::Tail { parent } => {
+            if let Some(parent) = parent {
+                ensure_task_exists(conn, parent)?;
+            }
+            // MAX + 1 instead of COUNT: subtree deletion leaves the sibling
+            // orders untouched, so gaps exist and COUNT could collide with
+            // an existing order.
+            let order = conn.query_row(
+                "SELECT COALESCE(MAX(display_order) + 1, 0) FROM tasks
+                 WHERE parent_id IS ?1 AND id IS NOT ?2",
+                rusqlite::params![parent, moving],
+                |row| row.get(0),
+            )?;
+            Ok((parent, order))
+        }
+        Placement::After(sibling) => {
+            let (parent, order): (Option<i64>, i64) = conn
+                .query_row(
+                    "SELECT parent_id, display_order FROM tasks WHERE id = ?1",
+                    [sibling],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
+                .map_err(|e| task_not_found(e, sibling))?;
             conn.execute(
                 "UPDATE tasks SET display_order = display_order + 1
-                 WHERE parent_id IS ?1 AND display_order > ?2",
-                rusqlite::params![parent_id, after],
+                 WHERE parent_id IS ?1 AND display_order > ?2 AND id IS NOT ?3",
+                rusqlite::params![parent, order, moving],
             )?;
-            Ok(after + 1)
+            Ok((parent, order + 1))
         }
-        // MAX + 1 instead of COUNT: subtree deletion leaves the sibling
-        // orders untouched, so gaps exist and COUNT could collide with an
-        // existing order.
-        None => Ok(conn.query_row(
-            "SELECT COALESCE(MAX(display_order) + 1, 0) FROM tasks WHERE parent_id IS ?1",
-            [parent_id],
-            |row| row.get(0),
-        )?),
     }
+}
+
+fn parent_of(conn: &Connection, id: i64) -> Result<Option<i64>, Error> {
+    conn.query_row("SELECT parent_id FROM tasks WHERE id = ?1", [id], |row| {
+        row.get(0)
+    })
+    .map_err(|e| task_not_found(e, id))
 }
 
 /// Inserts a fresh task row (no due date, both timestamps `now`) and
@@ -1613,6 +1613,10 @@ mod tests {
         db.with_action(|tx| Ok((write(tx)?, "test write".to_string())))
     }
 
+    fn tail(parent: Option<i64>) -> Placement {
+        Placement::Tail { parent }
+    }
+
     fn default_status(db: &Db) -> i64 {
         db.default_status_id().unwrap()
     }
@@ -1637,7 +1641,7 @@ mod tests {
     fn create_task_with_unknown_status_id_violates_fk() {
         let db = Db::open_in_memory("test").unwrap();
 
-        let result = db.create_task(None, "t", None, 999);
+        let result = db.create_task(tail(None), "t", 999);
 
         assert!(
             matches!(result, Err(Error::Sqlite(_))),
@@ -1782,7 +1786,7 @@ mod tests {
         db.delete_subtree(2).unwrap();
         db.delete_status(9).unwrap();
         let task = db
-            .create_task(None, "new", None, default_status(&db))
+            .create_task(tail(None), "new", default_status(&db))
             .unwrap();
         let status = db
             .create_status("New", StatusKind::Open, "red", 'n')
@@ -1982,9 +1986,9 @@ mod tests {
         let path = dir.path().join("stask.db");
         let db = Db::open(&path, "test").unwrap();
         let first = db
-            .create_task(None, "first", None, default_status(&db))
+            .create_task(tail(None), "first", default_status(&db))
             .unwrap();
-        db.create_task(None, "second", None, default_status(&db))
+        db.create_task(tail(None), "second", default_status(&db))
             .unwrap();
         let other = Connection::open(&path).unwrap();
         other.execute_batch("BEGIN IMMEDIATE").unwrap();
@@ -2029,9 +2033,9 @@ mod tests {
     fn undo_descriptions_name_the_action_and_its_target() {
         let db = Db::open_in_memory("test").unwrap();
         let a = db
-            .create_task(None, "a", None, default_status(&db))
+            .create_task(tail(None), "a", default_status(&db))
             .unwrap();
-        db.create_task(None, "b", None, default_status(&db))
+        db.create_task(tail(None), "b", default_status(&db))
             .unwrap();
         let done = db
             .list_statuses()
@@ -2045,7 +2049,7 @@ mod tests {
         assert_eq!(undo_description(), "set status of \"a\" to \"Done\"");
         db.move_task(a.id, TaskMove::Down).unwrap();
         assert_eq!(undo_description(), "move \"a\"");
-        db.reparent(a.id, None, None).unwrap();
+        db.reparent(a.id, tail(None)).unwrap();
         assert_eq!(undo_description(), "move \"a\"");
         db.update_status_kind(done.id, StatusKind::Open).unwrap();
         assert_eq!(undo_description(), "update status \"Done\"");
@@ -2078,11 +2082,11 @@ mod tests {
         let other = Db::open(&path, "test").unwrap();
         let initial = db.data_version().unwrap();
 
-        db.create_task(None, "own", None, default_status(&db))
+        db.create_task(tail(None), "own", default_status(&db))
             .unwrap();
         let after_own_write = db.data_version().unwrap();
         other
-            .create_task(None, "other", None, default_status(&other))
+            .create_task(tail(None), "other", default_status(&other))
             .unwrap();
         let after_other_write = db.data_version().unwrap();
 
@@ -2101,9 +2105,9 @@ mod tests {
         let db = Db::open_in_memory("test").unwrap();
         db.set_default_status(non_default_status(&db)).unwrap();
         let parent = db
-            .create_task(None, "parent", None, default_status(&db))
+            .create_task(tail(None), "parent", default_status(&db))
             .unwrap();
-        db.create_task(Some(parent.id), "child", None, default_status(&db))
+        db.create_task(tail(Some(parent.id)), "child", default_status(&db))
             .unwrap();
 
         let snapshot = db.load_all().unwrap();
@@ -2201,7 +2205,7 @@ mod tests {
         let path = dir.path().join("stask.db");
         let db = Db::open(&path, "test").unwrap();
         let task = db
-            .create_task(None, "t", None, default_status(&db))
+            .create_task(tail(None), "t", default_status(&db))
             .unwrap();
         let other = Connection::open(&path).unwrap();
         other.execute_batch("BEGIN IMMEDIATE").unwrap();
@@ -2221,7 +2225,7 @@ mod tests {
     fn sqlite_failure_other_than_busy_is_not_busy() {
         let db = Db::open_in_memory("test").unwrap();
 
-        let err = db.create_task(None, "t", None, 999).unwrap_err();
+        let err = db.create_task(tail(None), "t", 999).unwrap_err();
 
         assert!(matches!(err, Error::Sqlite(_)), "got {err:?}");
         assert!(!err.is_busy());
@@ -2240,7 +2244,7 @@ mod tests {
         let path = dir.path().join("stask.db");
         let db = Db::open(&path, "test").unwrap();
         let task = db
-            .create_task(None, "t", None, default_status(&db))
+            .create_task(tail(None), "t", default_status(&db))
             .unwrap();
         let other = Connection::open(&path).unwrap();
         other.execute_batch("BEGIN IMMEDIATE").unwrap();
@@ -2277,7 +2281,7 @@ mod tests {
         let path = dir.path().join("stask.db");
         let db = Db::open(&path, "test").unwrap();
         let task = db
-            .create_task(None, "t", None, default_status(&db))
+            .create_task(tail(None), "t", default_status(&db))
             .unwrap();
         db.rename_task(task.id, "renamed").unwrap();
         let other = Connection::open(&path).unwrap();
@@ -2310,7 +2314,7 @@ mod tests {
         db.load_all().unwrap();
 
         let created = other
-            .create_task(None, "from other", None, default_status(&other))
+            .create_task(tail(None), "from other", default_status(&other))
             .unwrap();
         let snapshot = db.load_all().unwrap();
         let write = db.rename_task(created.id, "renamed");
@@ -2359,7 +2363,7 @@ mod tests {
         let path = dir.path().join("stask.db");
         {
             let db = Db::open(&path, "test").unwrap();
-            db.create_task(None, "kept", None, default_status(&db))
+            db.create_task(tail(None), "kept", default_status(&db))
                 .unwrap();
         }
 
@@ -2484,13 +2488,13 @@ mod tests {
         let db = Db::open_in_memory("test").unwrap();
 
         let a = db
-            .create_task(None, "a", None, default_status(&db))
+            .create_task(tail(None), "a", default_status(&db))
             .unwrap();
         let b = db
-            .create_task(None, "b", None, default_status(&db))
+            .create_task(tail(None), "b", default_status(&db))
             .unwrap();
         let c = db
-            .create_task(None, "c", None, default_status(&db))
+            .create_task(tail(None), "c", default_status(&db))
             .unwrap();
 
         assert_eq!(a.display_order, 0);
@@ -2498,24 +2502,118 @@ mod tests {
         assert_eq!(c.display_order, 2);
     }
 
+    // Tests that After follows the sibling wherever it is now: the parent is
+    // read from the sibling when the write happens.
+    // Given: two handles on one file; roots p and q, and task x under p
+    // When: the MCP handle moves x under q, and the TUI then creates a task
+    //       right after x
+    // Then: the new task sits under q, right after x
+    #[test]
+    fn after_follows_a_sibling_moved_by_another_process() {
+        let (_dir, tui, mcp) = two_handles();
+        let status = default_status(&tui);
+        let p = tui.create_task(tail(None), "p", status).unwrap();
+        let q = tui.create_task(tail(None), "q", status).unwrap();
+        let x = tui.create_task(tail(Some(p.id)), "x", status).unwrap();
+        mcp.reparent(x.id, tail(Some(q.id))).unwrap();
+
+        let new = tui
+            .create_task(Placement::After(x.id), "new", status)
+            .unwrap();
+
+        assert_eq!(new.parent_id, Some(q.id));
+        assert_eq!(
+            titles_of(&tui.list_children(Some(q.id)).unwrap()),
+            ["x", "new"]
+        );
+    }
+
+    // Tests placing after a task that no longer exists.
+    // Given: an in-memory database without task 999
+    // When: a task is created, a snapshot pasted, and a task moved, each
+    //       after task 999
+    // Then: each fails with TaskNotFound(999) and nothing is recorded
+    #[test]
+    fn placing_after_a_missing_task_is_task_not_found() {
+        let db = Db::open_in_memory("test").unwrap();
+        let status = default_status(&db);
+        let t = db.create_task(tail(None), "t", status).unwrap();
+        let snapshot = db.snapshot_subtree(t.id).unwrap();
+        let before = history_rows(&db);
+
+        let created = db.create_task(Placement::After(999), "new", status);
+        let pasted = db.paste_subtree(&snapshot, Placement::After(999), status);
+        let moved = db.reparent(t.id, Placement::After(999));
+
+        assert!(
+            matches!(created, Err(Error::TaskNotFound(999))),
+            "{created:?}"
+        );
+        assert!(
+            matches!(pasted, Err(Error::TaskNotFound(999))),
+            "{pasted:?}"
+        );
+        assert!(matches!(moved, Err(Error::TaskNotFound(999))), "{moved:?}");
+        assert_eq!(history_rows(&db), before);
+    }
+
+    // Tests that a task cannot be moved to right after itself.
+    // Given: a root task t
+    // When: t is re-parented to After(t)
+    // Then: it fails with InvalidPlacement(t) and t stays where it was
+    #[test]
+    fn reparent_after_itself_is_invalid() {
+        let db = Db::open_in_memory("test").unwrap();
+        let t = db
+            .create_task(tail(None), "t", default_status(&db))
+            .unwrap();
+
+        let result = db.reparent(t.id, Placement::After(t.id));
+
+        assert!(matches!(result, Err(Error::InvalidPlacement(id)) if id == t.id));
+        assert_eq!(db.list_all().unwrap()[0], t);
+    }
+
+    // Tests that After a task's own descendant is a cycle.
+    // Given: a chain a > b > c
+    // When: a is re-parented to right after c (which would put a under b)
+    // Then: it fails with CycleDetected and nothing moves
+    #[test]
+    fn reparent_after_own_descendant_is_a_cycle() {
+        let db = Db::open_in_memory("test").unwrap();
+        let status = default_status(&db);
+        let a = db.create_task(tail(None), "a", status).unwrap();
+        let b = db.create_task(tail(Some(a.id)), "b", status).unwrap();
+        let c = db.create_task(tail(Some(b.id)), "c", status).unwrap();
+        let before = db.list_all().unwrap();
+
+        let result = db.reparent(a.id, Placement::After(c.id));
+
+        assert!(
+            matches!(result, Err(Error::CycleDetected { task, new_parent }) if task == a.id && new_parent == b.id),
+            "{result:?}"
+        );
+        assert_eq!(db.list_all().unwrap(), before);
+    }
+
     // Tests that a task can be inserted between existing siblings.
     // Given: three root tasks a(0), b(1), c(2)
-    // When: a task is created with after = b's display_order
+    // When: a task is created right after b
     // Then: the new task gets display_order b+1 (= 2), the following sibling
     //       c is shifted to 3, and the resulting order is a, b, new, c
     #[test]
-    fn create_task_inserts_after_given_display_order() {
+    fn create_task_after_a_sibling_lands_right_after_it() {
         let db = Db::open_in_memory("test").unwrap();
-        db.create_task(None, "a", None, default_status(&db))
+        db.create_task(tail(None), "a", default_status(&db))
             .unwrap();
         let b = db
-            .create_task(None, "b", None, default_status(&db))
+            .create_task(tail(None), "b", default_status(&db))
             .unwrap();
-        db.create_task(None, "c", None, default_status(&db))
+        db.create_task(tail(None), "c", default_status(&db))
             .unwrap();
 
         let new = db
-            .create_task(None, "new", Some(b.display_order), default_status(&db))
+            .create_task(Placement::After(b.id), "new", default_status(&db))
             .unwrap();
 
         assert_eq!(new.display_order, b.display_order + 1);
@@ -2534,23 +2632,18 @@ mod tests {
     fn create_task_insert_shifts_only_same_sibling_group() {
         let db = Db::open_in_memory("test").unwrap();
         let r1 = db
-            .create_task(None, "r1", None, default_status(&db))
+            .create_task(tail(None), "r1", default_status(&db))
             .unwrap();
-        db.create_task(None, "r2", None, default_status(&db))
+        db.create_task(tail(None), "r2", default_status(&db))
             .unwrap();
         let x = db
-            .create_task(Some(r1.id), "x", None, default_status(&db))
+            .create_task(tail(Some(r1.id)), "x", default_status(&db))
             .unwrap();
-        db.create_task(Some(r1.id), "y", None, default_status(&db))
+        db.create_task(tail(Some(r1.id)), "y", default_status(&db))
             .unwrap();
 
-        db.create_task(
-            Some(r1.id),
-            "new",
-            Some(x.display_order),
-            default_status(&db),
-        )
-        .unwrap();
+        db.create_task(Placement::After(x.id), "new", default_status(&db))
+            .unwrap();
 
         let children = db.list_children(Some(r1.id)).unwrap();
         let titles: Vec<&str> = children.iter().map(|t| t.title.as_str()).collect();
@@ -2575,7 +2668,7 @@ mod tests {
         let db = Db::open_in_memory("test").unwrap();
         let ready = non_default_status(&db);
 
-        let task = db.create_task(None, "t", None, ready).unwrap();
+        let task = db.create_task(tail(None), "t", ready).unwrap();
 
         assert_eq!(task.status_id, ready);
         let stored: i64 = db
@@ -2609,7 +2702,7 @@ mod tests {
     fn rename_task_updates_title_and_updated_at() {
         let db = Db::open_in_memory("test").unwrap();
         let task = db
-            .create_task(None, "old", None, default_status(&db))
+            .create_task(tail(None), "old", default_status(&db))
             .unwrap();
         let past = "2000-01-01T00:00:00Z";
         logged(&db, |c| {
@@ -2659,7 +2752,7 @@ mod tests {
         let db = Db::open_in_memory("test").unwrap();
         let doing = non_default_status(&db);
         let task = db
-            .create_task(None, "t", None, default_status(&db))
+            .create_task(tail(None), "t", default_status(&db))
             .unwrap();
         let past = "2000-01-01T00:00:00Z";
         logged(&db, |c| {
@@ -2708,7 +2801,7 @@ mod tests {
     fn set_due_stores_date_and_updates_updated_at() {
         let db = Db::open_in_memory("test").unwrap();
         let task = db
-            .create_task(None, "t", None, default_status(&db))
+            .create_task(tail(None), "t", default_status(&db))
             .unwrap();
         let past = "2000-01-01T00:00:00Z";
         logged(&db, |c| {
@@ -2740,7 +2833,7 @@ mod tests {
     fn set_due_with_none_clears_the_date() {
         let db = Db::open_in_memory("test").unwrap();
         let task = db
-            .create_task(None, "t", None, default_status(&db))
+            .create_task(tail(None), "t", default_status(&db))
             .unwrap();
         db.set_due(task.id, Some("2026-09-15")).unwrap();
 
@@ -2760,7 +2853,7 @@ mod tests {
     fn set_due_rejects_invalid_dates() {
         let db = Db::open_in_memory("test").unwrap();
         let task = db
-            .create_task(None, "t", None, default_status(&db))
+            .create_task(tail(None), "t", default_status(&db))
             .unwrap();
 
         for bad in ["2026/09/15", "2026-02-30", "2026-9-5", "someday"] {
@@ -2796,7 +2889,7 @@ mod tests {
     fn set_note_replaces_note_and_updates_updated_at() {
         let db = Db::open_in_memory("test").unwrap();
         let task = db
-            .create_task(None, "t", None, default_status(&db))
+            .create_task(tail(None), "t", default_status(&db))
             .unwrap();
         db.set_note(task.id, "old entry\n").unwrap();
         let past = "2000-01-01T00:00:00Z";
@@ -2838,7 +2931,7 @@ mod tests {
     fn undo_of_note_edits_restores_previous_text() {
         let db = Db::open_in_memory("test").unwrap();
         let task = db
-            .create_task(None, "設計", None, default_status(&db))
+            .create_task(tail(None), "設計", default_status(&db))
             .unwrap();
         db.set_note(task.id, "entry\n").unwrap();
         db.set_note(task.id, "rewritten\n").unwrap();
@@ -2861,7 +2954,7 @@ mod tests {
     fn undo_of_set_due_restores_previous_value() {
         let db = Db::open_in_memory("test").unwrap();
         let task = db
-            .create_task(None, "設計", None, default_status(&db))
+            .create_task(tail(None), "設計", default_status(&db))
             .unwrap();
         db.set_due(task.id, Some("2026-09-15")).unwrap();
         db.set_due(task.id, Some("2026-10-01")).unwrap();
@@ -2885,14 +2978,14 @@ mod tests {
     fn list_all_returns_every_task() {
         let db = Db::open_in_memory("test").unwrap();
         let r1 = db
-            .create_task(None, "r1", None, default_status(&db))
+            .create_task(tail(None), "r1", default_status(&db))
             .unwrap();
-        db.create_task(None, "r2", None, default_status(&db))
+        db.create_task(tail(None), "r2", default_status(&db))
             .unwrap();
         let child = db
-            .create_task(Some(r1.id), "child", None, default_status(&db))
+            .create_task(tail(Some(r1.id)), "child", default_status(&db))
             .unwrap();
-        db.create_task(Some(child.id), "grandchild", None, default_status(&db))
+        db.create_task(tail(Some(child.id)), "grandchild", default_status(&db))
             .unwrap();
 
         let all = db.list_all().unwrap();
@@ -2910,15 +3003,15 @@ mod tests {
     fn list_children_returns_roots_in_display_order() {
         let db = Db::open_in_memory("test").unwrap();
         let a = db
-            .create_task(None, "a", None, default_status(&db))
+            .create_task(tail(None), "a", default_status(&db))
             .unwrap();
         let b = db
-            .create_task(None, "b", None, default_status(&db))
+            .create_task(tail(None), "b", default_status(&db))
             .unwrap();
         let c = db
-            .create_task(None, "c", None, default_status(&db))
+            .create_task(tail(None), "c", default_status(&db))
             .unwrap();
-        db.create_task(Some(a.id), "child", None, default_status(&db))
+        db.create_task(tail(Some(a.id)), "child", default_status(&db))
             .unwrap();
         for (id, key) in [(c.id, 0), (a.id, 1), (b.id, 2)] {
             logged(&db, |c| {
@@ -2941,12 +3034,12 @@ mod tests {
     /// Returns (a, b, c, x, y, leaf).
     fn structure_fixture(db: &Db) -> (Task, Task, Task, Task, Task, Task) {
         let status = default_status(db);
-        let a = db.create_task(None, "a", None, status).unwrap();
-        let b = db.create_task(None, "b", None, status).unwrap();
-        let c = db.create_task(None, "c", None, status).unwrap();
-        let x = db.create_task(Some(b.id), "x", None, status).unwrap();
-        let y = db.create_task(Some(b.id), "y", None, status).unwrap();
-        let leaf = db.create_task(Some(x.id), "leaf", None, status).unwrap();
+        let a = db.create_task(tail(None), "a", status).unwrap();
+        let b = db.create_task(tail(None), "b", status).unwrap();
+        let c = db.create_task(tail(None), "c", status).unwrap();
+        let x = db.create_task(tail(Some(b.id)), "x", status).unwrap();
+        let y = db.create_task(tail(Some(b.id)), "y", status).unwrap();
+        let leaf = db.create_task(tail(Some(x.id)), "leaf", status).unwrap();
         (a, b, c, x, y, leaf)
     }
 
@@ -3046,11 +3139,11 @@ mod tests {
     /// is why the engine walks trees with an explicit stack.
     fn deep_chain(db: &Db, depth: usize) -> (Task, Task) {
         let status = default_status(db);
-        let top = db.create_task(None, "level 0", None, status).unwrap();
+        let top = db.create_task(tail(None), "level 0", status).unwrap();
         let mut current = top.clone();
         for level in 1..depth {
             current = db
-                .create_task(Some(current.id), &format!("level {level}"), None, status)
+                .create_task(tail(Some(current.id)), &format!("level {level}"), status)
                 .unwrap();
         }
         (top, current)
@@ -3103,7 +3196,7 @@ mod tests {
     fn snapshot_of_leaf_holds_one_node_with_title_and_note() {
         let db = Db::open_in_memory("test").unwrap();
         let task = db
-            .create_task(None, "a", None, default_status(&db))
+            .create_task(tail(None), "a", default_status(&db))
             .unwrap();
         db.set_note(task.id, "line 1\nline 2").unwrap();
 
@@ -3177,7 +3270,7 @@ mod tests {
 
     // Tests pasting right after a given sibling.
     // Given: roots a(0), b(1), c(2) and a snapshot of b's child x
-    // When: it is pasted at the root level after a's display order
+    // When: it is pasted right after a
     // Then: the copy lands between a and b, and b and c shift down so the
     //       orders stay dense
     #[test]
@@ -3186,7 +3279,7 @@ mod tests {
         let (a, _, _, x, ..) = structure_fixture(&db);
         let snapshot = db.snapshot_subtree(x.id).unwrap();
 
-        db.paste_subtree(&snapshot, None, Some(a.display_order), default_status(&db))
+        db.paste_subtree(&snapshot, Placement::After(a.id), default_status(&db))
             .unwrap();
 
         let roots = db.list_children(None).unwrap();
@@ -3204,7 +3297,7 @@ mod tests {
         let (a, b, ..) = structure_fixture(&db);
         let snapshot = db.snapshot_subtree(a.id).unwrap();
 
-        db.paste_subtree(&snapshot, Some(b.id), None, default_status(&db))
+        db.paste_subtree(&snapshot, tail(Some(b.id)), default_status(&db))
             .unwrap();
 
         let children = db.list_children(Some(b.id)).unwrap();
@@ -3236,7 +3329,7 @@ mod tests {
         let ready = non_default_status(&db);
         let snapshot = db.snapshot_subtree(root).unwrap();
 
-        let new_root = db.paste_subtree(&snapshot, None, None, ready).unwrap();
+        let new_root = db.paste_subtree(&snapshot, tail(None), ready).unwrap();
 
         assert_eq!(db.snapshot_subtree(new_root).unwrap(), snapshot);
         let copies = subtree_tasks(&db, new_root);
@@ -3270,7 +3363,7 @@ mod tests {
         let steps_before = undo_descriptions(&db).len();
 
         let new_root = db
-            .paste_subtree(&snapshot, None, None, default_status(&db))
+            .paste_subtree(&snapshot, tail(None), default_status(&db))
             .unwrap();
         let descriptions = undo_descriptions(&db);
         let undone = db.undo().unwrap().expect("there is a step to undo");
@@ -3296,7 +3389,7 @@ mod tests {
         db.delete_subtree(root).unwrap();
 
         let new_root = db
-            .paste_subtree(&snapshot, None, None, default_status(&db))
+            .paste_subtree(&snapshot, tail(None), default_status(&db))
             .unwrap();
 
         assert_eq!(db.snapshot_subtree(new_root).unwrap(), snapshot);
@@ -3315,7 +3408,7 @@ mod tests {
         let snapshot = db.snapshot_subtree(top.id).unwrap();
 
         let new_root = db
-            .paste_subtree(&snapshot, None, None, default_status(&db))
+            .paste_subtree(&snapshot, tail(None), default_status(&db))
             .unwrap();
 
         assert_eq!(db.count_subtree(new_root).unwrap(), 3000);
@@ -3333,7 +3426,7 @@ mod tests {
         let snapshot = db.snapshot_subtree(a.id).unwrap();
         let steps_before = undo_descriptions(&db);
 
-        let result = db.paste_subtree(&snapshot, Some(999), None, default_status(&db));
+        let result = db.paste_subtree(&snapshot, tail(Some(999)), default_status(&db));
 
         assert!(matches!(result, Err(Error::TaskNotFound(999))));
         assert_eq!(db.list_all().unwrap().len(), 6);
@@ -3350,7 +3443,7 @@ mod tests {
         let db = Db::open_in_memory("test").unwrap();
         let (_, b, c, ..) = structure_fixture(&db);
 
-        db.reparent(c.id, Some(b.id), None).unwrap();
+        db.reparent(c.id, tail(Some(b.id))).unwrap();
 
         let roots = db.list_children(None).unwrap();
         assert_eq!(titles_of(&roots), ["a", "b"]);
@@ -3362,7 +3455,7 @@ mod tests {
 
     // Tests re-parenting into the middle of another sibling group.
     // Given: roots a(0), b(1), c(2) where b has children x(0), y(1)
-    // When: a is re-parented under b with after = x's display_order (0)
+    // When: a is re-parented to right after x (under b)
     // Then: b's children become x(0), a(1), y(2) and the root group
     //       compacts to b(0), c(1)
     #[test]
@@ -3370,8 +3463,7 @@ mod tests {
         let db = Db::open_in_memory("test").unwrap();
         let (a, b, _, x, ..) = structure_fixture(&db);
 
-        db.reparent(a.id, Some(b.id), Some(x.display_order))
-            .unwrap();
+        db.reparent(a.id, Placement::After(x.id)).unwrap();
 
         let children = db.list_children(Some(b.id)).unwrap();
         assert_eq!(titles_of(&children), ["x", "a", "y"]);
@@ -3383,7 +3475,7 @@ mod tests {
 
     // Tests re-parenting up to the root level (the outdent shape).
     // Given: roots a(0), b(1), c(2) where b has children x(0), y(1)
-    // When: x is re-parented to the root level right after b (after = 1)
+    // When: x is re-parented to right after b (the root level)
     // Then: the roots become a(0), b(1), x(2), c(3), x keeps its own child,
     //       and b's remaining child compacts to y(0)
     #[test]
@@ -3391,7 +3483,7 @@ mod tests {
         let db = Db::open_in_memory("test").unwrap();
         let (_, b, _, x, ..) = structure_fixture(&db);
 
-        db.reparent(x.id, None, Some(b.display_order)).unwrap();
+        db.reparent(x.id, Placement::After(b.id)).unwrap();
 
         let roots = db.list_children(None).unwrap();
         assert_eq!(titles_of(&roots), ["a", "b", "x", "c"]);
@@ -3411,7 +3503,7 @@ mod tests {
         let db = Db::open_in_memory("test").unwrap();
         let (_, b, ..) = structure_fixture(&db);
 
-        let result = db.reparent(b.id, Some(b.id), None);
+        let result = db.reparent(b.id, tail(Some(b.id)));
 
         assert!(matches!(
             result,
@@ -3429,7 +3521,7 @@ mod tests {
         let db = Db::open_in_memory("test").unwrap();
         let (_, b, _, x, _, leaf) = structure_fixture(&db);
 
-        let result = db.reparent(b.id, Some(leaf.id), None);
+        let result = db.reparent(b.id, tail(Some(leaf.id)));
 
         assert!(matches!(result, Err(Error::CycleDetected { .. })));
         assert_eq!(titles_of(&db.list_children(None).unwrap()), ["a", "b", "c"]);
@@ -3447,7 +3539,7 @@ mod tests {
         let db = Db::open_in_memory("test").unwrap();
         let (top, deepest) = deep_chain(&db, 3000);
 
-        let result = db.reparent(top.id, Some(deepest.id), None);
+        let result = db.reparent(top.id, tail(Some(deepest.id)));
 
         assert!(matches!(result, Err(Error::CycleDetected { .. })));
     }
@@ -3463,10 +3555,10 @@ mod tests {
         let db = Db::open_in_memory("test").unwrap();
         let (top, _) = deep_chain(&db, 3000);
         let other = db
-            .create_task(None, "other", None, default_status(&db))
+            .create_task(tail(None), "other", default_status(&db))
             .unwrap();
 
-        db.reparent(top.id, Some(other.id), None).unwrap();
+        db.reparent(top.id, tail(Some(other.id))).unwrap();
 
         let children = db.list_children(Some(other.id)).unwrap();
         assert_eq!(titles_of(&children), ["level 0"]);
@@ -3480,7 +3572,7 @@ mod tests {
     fn reparent_unknown_task_fails() {
         let db = Db::open_in_memory("test").unwrap();
 
-        let result = db.reparent(999, None, None);
+        let result = db.reparent(999, tail(None));
 
         assert!(matches!(result, Err(Error::TaskNotFound(999))));
     }
@@ -3497,7 +3589,7 @@ mod tests {
         db.delete_subtree(b.id).unwrap();
 
         let created = db
-            .create_task(None, "new", None, default_status(&db))
+            .create_task(tail(None), "new", default_status(&db))
             .unwrap();
 
         let roots = db.list_children(None).unwrap();
@@ -3519,12 +3611,12 @@ mod tests {
         let status = default_status(&db);
         let (_, b, ..) = structure_fixture(&db);
         db.delete_subtree(b.id).unwrap();
-        let extra = db.create_task(None, "extra", None, status).unwrap();
+        let extra = db.create_task(tail(None), "extra", status).unwrap();
         let child = db
-            .create_task(Some(extra.id), "child", None, status)
+            .create_task(tail(Some(extra.id)), "child", status)
             .unwrap();
 
-        db.reparent(child.id, None, None).unwrap();
+        db.reparent(child.id, tail(None)).unwrap();
 
         let roots = db.list_children(None).unwrap();
         assert_eq!(roots.last().unwrap().id, child.id);
@@ -3723,9 +3815,9 @@ mod tests {
             .find(|s| !s.is_default && s.id != other)
             .unwrap()
             .id;
-        db.create_task(None, "a", None, default).unwrap();
-        db.create_task(None, "b", None, default).unwrap();
-        db.create_task(None, "c", None, other).unwrap();
+        db.create_task(tail(None), "a", default).unwrap();
+        db.create_task(tail(None), "b", default).unwrap();
+        db.create_task(tail(None), "c", other).unwrap();
 
         assert_eq!(db.count_tasks_with_status(default).unwrap(), 2);
         assert_eq!(db.count_tasks_with_status(other).unwrap(), 1);
@@ -3757,8 +3849,8 @@ mod tests {
     fn delete_status_in_use_is_rejected_with_count() {
         let db = Db::open_in_memory("test").unwrap();
         let status = deletable_status(&db);
-        db.create_task(None, "a", None, status.id).unwrap();
-        db.create_task(None, "b", None, status.id).unwrap();
+        db.create_task(tail(None), "a", status.id).unwrap();
+        db.create_task(tail(None), "b", status.id).unwrap();
 
         let result = db.delete_status(status.id);
 
@@ -3975,7 +4067,7 @@ mod tests {
     fn noop_action_is_invisible_to_other_processes() {
         let (_dir, tui, mcp) = two_handles();
         let task = tui
-            .create_task(None, "only", None, default_status(&tui))
+            .create_task(tail(None), "only", default_status(&tui))
             .unwrap();
         let history = history_rows(&tui);
         let version = mcp.data_version().unwrap();
@@ -3997,7 +4089,7 @@ mod tests {
         let status = default_status(&db);
 
         for n in 0..=HISTORY_LIMIT {
-            db.create_task(None, &format!("t{n}"), None, status)
+            db.create_task(tail(None), &format!("t{n}"), status)
                 .unwrap();
         }
 
@@ -4016,7 +4108,7 @@ mod tests {
     fn undo_does_not_clobber_a_later_change_by_another_process() {
         let (_dir, tui, mcp) = two_handles();
         let task = tui
-            .create_task(None, "old", None, default_status(&tui))
+            .create_task(tail(None), "old", default_status(&tui))
             .unwrap();
         tui.rename_task(task.id, "new").unwrap();
         mcp.set_due(task.id, Some("2026-12-31")).unwrap();
@@ -4041,11 +4133,11 @@ mod tests {
     fn undo_of_a_delete_does_not_collide_with_a_new_task() {
         let (_dir, tui, mcp) = two_handles();
         let a = tui
-            .create_task(None, "a", None, default_status(&tui))
+            .create_task(tail(None), "a", default_status(&tui))
             .unwrap();
         tui.delete_subtree(a.id).unwrap();
         let b = mcp
-            .create_task(None, "b", None, default_status(&mcp))
+            .create_task(tail(None), "b", default_status(&mcp))
             .unwrap();
 
         tui.undo().unwrap().expect("undo the create of b");
@@ -4065,7 +4157,7 @@ mod tests {
     fn every_reported_undo_changes_the_data() {
         let (_dir, tui, mcp) = two_handles();
         let task = tui
-            .create_task(None, "t", None, default_status(&tui))
+            .create_task(tail(None), "t", default_status(&tui))
             .unwrap();
         mcp.delete_subtree(task.id).unwrap();
 
@@ -4089,7 +4181,7 @@ mod tests {
         {
             let db = Db::open(&path, "tui").unwrap();
             let task = db
-                .create_task(None, "old", None, default_status(&db))
+                .create_task(tail(None), "old", default_status(&db))
                 .unwrap();
             db.rename_task(task.id, "new").unwrap();
         }
@@ -4109,9 +4201,9 @@ mod tests {
     #[test]
     fn undo_outcome_names_the_actor_and_ownership() {
         let (_dir, tui, mcp) = two_handles();
-        mcp.create_task(None, "from mcp", None, default_status(&mcp))
+        mcp.create_task(tail(None), "from mcp", default_status(&mcp))
             .unwrap();
-        tui.create_task(None, "from tui", None, default_status(&tui))
+        tui.create_task(tail(None), "from tui", default_status(&tui))
             .unwrap();
 
         let first = tui.undo().unwrap().unwrap();
@@ -4135,8 +4227,8 @@ mod tests {
         let path = dir.path().join("stask.db");
         let db = Db::open(&path, "test").unwrap();
         let status = default_status(&db);
-        let a = db.create_task(None, "a", None, status).unwrap();
-        let b = db.create_task(None, "b", None, status).unwrap();
+        let a = db.create_task(tail(None), "a", status).unwrap();
+        let b = db.create_task(tail(None), "b", status).unwrap();
         Connection::open(&path)
             .unwrap()
             .execute("DELETE FROM tasks WHERE id = ?1", [b.id])
@@ -4167,7 +4259,7 @@ mod tests {
         let path = dir.path().join("stask.db");
         let db = Db::open(&path, "test").unwrap();
         let task = db
-            .create_task(None, "t", None, default_status(&db))
+            .create_task(tail(None), "t", default_status(&db))
             .unwrap();
         db.undo().unwrap().expect("undo the create");
         Connection::open(&path)
@@ -4199,7 +4291,7 @@ mod tests {
     fn undo_own_refuses_another_sessions_step() {
         let (_dir, tui, mcp) = two_handles();
         let task = mcp
-            .create_task(None, "old", None, default_status(&mcp))
+            .create_task(tail(None), "old", default_status(&mcp))
             .unwrap();
         tui.rename_task(task.id, "new").unwrap();
 
@@ -4220,7 +4312,7 @@ mod tests {
     fn redo_own_refuses_a_step_someone_else_undid() {
         let (_dir, tui, mcp) = two_handles();
         let task = mcp
-            .create_task(None, "t", None, default_status(&mcp))
+            .create_task(tail(None), "t", default_status(&mcp))
             .unwrap();
         tui.undo()
             .unwrap()
@@ -4244,7 +4336,7 @@ mod tests {
     fn undo_own_and_redo_own_work_on_own_steps() {
         let (_dir, _tui, mcp) = two_handles();
         let task = mcp
-            .create_task(None, "t", None, default_status(&mcp))
+            .create_task(tail(None), "t", default_status(&mcp))
             .unwrap();
 
         let undone = mcp.undo_own().unwrap().unwrap();
@@ -4333,7 +4425,7 @@ mod tests {
         let second = non_default_status(&tui);
         tui.begin_undo_scope().unwrap();
         tui.update_status_label(first, "one").unwrap();
-        mcp.create_task(None, "from mcp", None, default_status(&mcp))
+        mcp.create_task(tail(None), "from mcp", default_status(&mcp))
             .unwrap();
         let refused = tui.undo();
         tui.update_status_label(second, "two").unwrap();
@@ -4362,7 +4454,7 @@ mod tests {
     fn write_without_an_undo_step_is_refused() {
         let db = Db::open_in_memory("test").unwrap();
         let task = db
-            .create_task(None, "kept", None, default_status(&db))
+            .create_task(tail(None), "kept", default_status(&db))
             .unwrap();
 
         let result = db
@@ -4385,7 +4477,7 @@ mod tests {
     fn update_logs_the_previous_row_as_json() {
         let db = Db::open_in_memory("test").unwrap();
         let task = db
-            .create_task(None, "old", None, default_status(&db))
+            .create_task(tail(None), "old", default_status(&db))
             .unwrap();
         let status = non_default_status(&db);
         let before = logged_entries(&db).len();
@@ -4447,7 +4539,7 @@ mod tests {
         let path = dir.path().join("stask.db");
         let db = Db::open(&path, "test").unwrap();
         let task = db
-            .create_task(None, "t", None, default_status(&db))
+            .create_task(tail(None), "t", default_status(&db))
             .unwrap();
         Connection::open(&path)
             .unwrap()
@@ -4477,10 +4569,10 @@ mod tests {
         let db = Db::open_in_memory("test").unwrap();
         let status = default_status(&db);
         let parent = db
-            .create_task(None, "it's \"quoted\" {\"a\":1}", None, status)
+            .create_task(tail(None), "it's \"quoted\" {\"a\":1}", status)
             .unwrap();
         let child = db
-            .create_task(Some(parent.id), "child", None, status)
+            .create_task(tail(Some(parent.id)), "child", status)
             .unwrap();
         db.set_due(child.id, Some("2026-09-30")).unwrap();
         let custom = db
@@ -4489,7 +4581,7 @@ mod tests {
         let state = |db: &Db| (db.list_all().unwrap(), db.list_statuses().unwrap());
         let changes: [&dyn Fn(&Db); 6] = [
             &|db| {
-                db.create_task(Some(parent.id), "new", None, status)
+                db.create_task(tail(Some(parent.id)), "new", status)
                     .unwrap();
             },
             &|db| db.rename_task(child.id, "renamed").unwrap(),
@@ -4540,7 +4632,7 @@ mod tests {
     fn mutations_push_described_undo_steps() {
         let db = Db::open_in_memory("test").unwrap();
         let task = db
-            .create_task(None, "設計", None, default_status(&db))
+            .create_task(tail(None), "設計", default_status(&db))
             .unwrap();
 
         db.rename_task(task.id, "実装").unwrap();
@@ -4568,7 +4660,7 @@ mod tests {
         let db = Db::open_in_memory("test").unwrap();
         let tricky = "it's ?1 -- 100%";
         let task = db
-            .create_task(None, tricky, None, default_status(&db))
+            .create_task(tail(None), tricky, default_status(&db))
             .unwrap();
         db.rename_task(task.id, "plain").unwrap();
 
@@ -4586,7 +4678,7 @@ mod tests {
     fn noop_action_pushes_no_undo_step() {
         let db = Db::open_in_memory("test").unwrap();
         let task = db
-            .create_task(None, "only", None, default_status(&db))
+            .create_task(tail(None), "only", default_status(&db))
             .unwrap();
         let before = history_rows(&db);
 
@@ -4604,11 +4696,11 @@ mod tests {
     fn failed_action_pushes_no_undo_step() {
         let db = Db::open_in_memory("test").unwrap();
         let status = default_status(&db);
-        let a = db.create_task(None, "a", None, status).unwrap();
-        let b = db.create_task(Some(a.id), "b", None, status).unwrap();
+        let a = db.create_task(tail(None), "a", status).unwrap();
+        let b = db.create_task(tail(Some(a.id)), "b", status).unwrap();
         let before = history_rows(&db);
 
-        let result = db.reparent(a.id, Some(b.id), None);
+        let result = db.reparent(a.id, tail(Some(b.id)));
 
         assert!(matches!(result, Err(Error::CycleDetected { .. })));
         assert_eq!(history_rows(&db), before);
@@ -4642,12 +4734,12 @@ mod tests {
     /// NULL and non-NULL due dates. Returns the subtree root's id.
     fn subtree_fixture(db: &Db) -> i64 {
         let status = default_status(db);
-        let root = db.create_task(None, "root", None, status).unwrap();
-        db.create_task(None, "keep", None, status).unwrap();
-        let x = db.create_task(Some(root.id), "x", None, status).unwrap();
-        let y = db.create_task(Some(root.id), "y", None, status).unwrap();
-        let z = db.create_task(Some(root.id), "z", None, status).unwrap();
-        db.create_task(Some(x.id), "leaf", None, status).unwrap();
+        let root = db.create_task(tail(None), "root", status).unwrap();
+        db.create_task(tail(None), "keep", status).unwrap();
+        let x = db.create_task(tail(Some(root.id)), "x", status).unwrap();
+        let y = db.create_task(tail(Some(root.id)), "y", status).unwrap();
+        let z = db.create_task(tail(Some(root.id)), "z", status).unwrap();
+        db.create_task(tail(Some(x.id)), "leaf", status).unwrap();
         // A gap in the middle sibling group: orders become x(0), z(2).
         db.delete_subtree(y.id).unwrap();
         db.set_due(z.id, Some("2026-10-01")).unwrap();
@@ -4685,7 +4777,7 @@ mod tests {
     fn undo_of_create_removes_the_task() {
         let db = Db::open_in_memory("test").unwrap();
         let task = db
-            .create_task(None, "t", None, default_status(&db))
+            .create_task(tail(None), "t", default_status(&db))
             .unwrap();
 
         let outcome = db.undo().unwrap().expect("there is a step to undo");
@@ -4727,7 +4819,7 @@ mod tests {
     fn new_edit_after_undo_discards_redo() {
         let db = Db::open_in_memory("test").unwrap();
         let task = db
-            .create_task(None, "a", None, default_status(&db))
+            .create_task(tail(None), "a", default_status(&db))
             .unwrap();
         db.rename_task(task.id, "b").unwrap();
         db.undo().unwrap().expect("undo the rename");
@@ -4855,7 +4947,7 @@ mod tests {
     fn scoped_undo_stops_at_the_scope_boundary() {
         let db = Db::open_in_memory("test").unwrap();
         let task = db
-            .create_task(None, "old", None, default_status(&db))
+            .create_task(tail(None), "old", default_status(&db))
             .unwrap();
         db.rename_task(task.id, "new").unwrap();
         let victim = deletable_status(&db);
@@ -4923,7 +5015,7 @@ mod tests {
     fn scope_with_every_edit_undone_leaves_no_step_and_no_outer_redo() {
         let db = Db::open_in_memory("test").unwrap();
         let task = db
-            .create_task(None, "old", None, default_status(&db))
+            .create_task(tail(None), "old", default_status(&db))
             .unwrap();
         db.rename_task(task.id, "new").unwrap();
         db.undo().unwrap().expect("undo the rename");
@@ -4949,7 +5041,7 @@ mod tests {
     #[test]
     fn scope_without_edits_pushes_nothing() {
         let db = Db::open_in_memory("test").unwrap();
-        db.create_task(None, "t", None, default_status(&db))
+        db.create_task(tail(None), "t", default_status(&db))
             .unwrap();
 
         db.begin_undo_scope().unwrap();
@@ -4971,7 +5063,7 @@ mod tests {
     fn redo_after_closing_a_scope_with_edits_is_empty() {
         let db = Db::open_in_memory("test").unwrap();
         let task = db
-            .create_task(None, "old", None, default_status(&db))
+            .create_task(tail(None), "old", default_status(&db))
             .unwrap();
         db.rename_task(task.id, "new").unwrap();
         db.undo().unwrap().expect("undo the rename");
@@ -5073,10 +5165,10 @@ mod tests {
     fn search_matches_japanese_word_in_title_or_note() {
         let db = Db::open_in_memory("test").unwrap();
         let status = default_status(&db);
-        db.create_task(None, "API 設計", None, status).unwrap();
-        let noted = db.create_task(None, "auth", None, status).unwrap();
+        db.create_task(tail(None), "API 設計", status).unwrap();
+        let noted = db.create_task(tail(None), "auth", status).unwrap();
         db.set_note(noted.id, "JWT の設計を検討した").unwrap();
-        db.create_task(None, "unrelated", None, status).unwrap();
+        db.create_task(tail(None), "unrelated", status).unwrap();
 
         let titles = search_titles(&db, &text_query("設計"));
 
@@ -5092,10 +5184,10 @@ mod tests {
     fn search_treats_like_wildcards_literally() {
         let db = Db::open_in_memory("test").unwrap();
         let status = default_status(&db);
-        db.create_task(None, "off 50%", None, status).unwrap();
-        db.create_task(None, "off 50x", None, status).unwrap();
-        db.create_task(None, "a_b", None, status).unwrap();
-        db.create_task(None, "axb", None, status).unwrap();
+        db.create_task(tail(None), "off 50%", status).unwrap();
+        db.create_task(tail(None), "off 50x", status).unwrap();
+        db.create_task(tail(None), "a_b", status).unwrap();
+        db.create_task(tail(None), "axb", status).unwrap();
 
         assert_eq!(search_titles(&db, &text_query("50%")), ["off 50%"]);
         assert_eq!(search_titles(&db, &text_query("a_b")), ["a_b"]);
@@ -5109,8 +5201,8 @@ mod tests {
     fn search_treats_escape_character_literally() {
         let db = Db::open_in_memory("test").unwrap();
         let status = default_status(&db);
-        db.create_task(None, "path C:\\dir", None, status).unwrap();
-        db.create_task(None, "path C:dir", None, status).unwrap();
+        db.create_task(tail(None), "path C:\\dir", status).unwrap();
+        db.create_task(tail(None), "path C:dir", status).unwrap();
 
         assert_eq!(search_titles(&db, &text_query("C:\\dir")), ["path C:\\dir"]);
     }
@@ -5123,9 +5215,9 @@ mod tests {
     #[test]
     fn search_open_filter_hides_finished_tasks() {
         let db = Db::open_in_memory("test").unwrap();
-        db.create_task(None, "open task", None, default_status(&db))
+        db.create_task(tail(None), "open task", default_status(&db))
             .unwrap();
-        db.create_task(None, "done task", None, done_status(&db))
+        db.create_task(tail(None), "done task", done_status(&db))
             .unwrap();
 
         let open_only = search_titles(
@@ -5149,9 +5241,9 @@ mod tests {
     fn search_status_filter_matches_exactly_that_status() {
         let db = Db::open_in_memory("test").unwrap();
         let ready = non_default_status(&db);
-        db.create_task(None, "default", None, default_status(&db))
+        db.create_task(tail(None), "default", default_status(&db))
             .unwrap();
-        db.create_task(None, "ready", None, ready).unwrap();
+        db.create_task(tail(None), "ready", ready).unwrap();
 
         let titles = search_titles(
             &db,
@@ -5174,15 +5266,15 @@ mod tests {
     fn search_overdue_filter_keeps_only_open_past_due_tasks() {
         let db = Db::open_in_memory("test").unwrap();
         let status = default_status(&db);
-        let overdue = db.create_task(None, "overdue", None, status).unwrap();
+        let overdue = db.create_task(tail(None), "overdue", status).unwrap();
         db.set_due(overdue.id, Some("2026-09-12")).unwrap();
-        let today_task = db.create_task(None, "due today", None, status).unwrap();
+        let today_task = db.create_task(tail(None), "due today", status).unwrap();
         db.set_due(today_task.id, Some(TODAY)).unwrap();
-        let future = db.create_task(None, "future", None, status).unwrap();
+        let future = db.create_task(tail(None), "future", status).unwrap();
         db.set_due(future.id, Some("2026-09-14")).unwrap();
-        db.create_task(None, "no due", None, status).unwrap();
+        db.create_task(tail(None), "no due", status).unwrap();
         let done = db
-            .create_task(None, "done late", None, done_status(&db))
+            .create_task(tail(None), "done late", done_status(&db))
             .unwrap();
         db.set_due(done.id, Some("2026-09-01")).unwrap();
 
@@ -5205,10 +5297,10 @@ mod tests {
     fn search_due_sort_is_ascending_with_nulls_last() {
         let db = Db::open_in_memory("test").unwrap();
         let status = default_status(&db);
-        let late = db.create_task(None, "late", None, status).unwrap();
+        let late = db.create_task(tail(None), "late", status).unwrap();
         db.set_due(late.id, Some("2026-12-01")).unwrap();
-        db.create_task(None, "undated", None, status).unwrap();
-        let early = db.create_task(None, "early", None, status).unwrap();
+        db.create_task(tail(None), "undated", status).unwrap();
+        let early = db.create_task(tail(None), "early", status).unwrap();
         db.set_due(early.id, Some("2026-09-20")).unwrap();
 
         let titles = search_titles(
@@ -5236,7 +5328,7 @@ mod tests {
             ("b", "2026-02-01T00:00:00Z", "2026-01-01T00:00:00Z"),
             ("c", "2026-03-01T00:00:00Z", "2026-02-01T00:00:00Z"),
         ] {
-            let task = db.create_task(None, title, None, status).unwrap();
+            let task = db.create_task(tail(None), title, status).unwrap();
             logged(&db, |c| {
                 c.execute(
                     "UPDATE tasks SET created_at = ?1, updated_at = ?2 WHERE id = ?3",
@@ -5274,7 +5366,7 @@ mod tests {
         let db = Db::open_in_memory("test").unwrap();
         let status = default_status(&db);
         for title in ["banana", "apple", "cherry"] {
-            db.create_task(None, title, None, status).unwrap();
+            db.create_task(tail(None), title, status).unwrap();
         }
 
         let titles = search_titles(
@@ -5298,14 +5390,14 @@ mod tests {
     fn search_tree_order_flattens_depth_first_by_display_order() {
         let db = Db::open_in_memory("test").unwrap();
         let status = default_status(&db);
-        let b = db.create_task(None, "B", None, status).unwrap();
-        let a = db.create_task(None, "A", None, status).unwrap();
-        db.create_task(Some(a.id), "A2", None, status).unwrap();
+        let b = db.create_task(tail(None), "B", status).unwrap();
+        let a = db.create_task(tail(None), "A", status).unwrap();
+        db.create_task(tail(Some(a.id)), "A2", status).unwrap();
         let a2 = db.list_children(Some(a.id)).unwrap()[0].clone();
-        db.create_task(Some(a.id), "A1", None, status).unwrap();
+        db.create_task(tail(Some(a.id)), "A1", status).unwrap();
         // Swap the children so display order disagrees with insertion order.
         db.move_task(a2.id, TaskMove::Down).unwrap();
-        db.create_task(Some(b.id), "B1", None, status).unwrap();
+        db.create_task(tail(Some(b.id)), "B1", status).unwrap();
 
         let titles = search_titles(&db, &Query::default());
 
@@ -5321,13 +5413,13 @@ mod tests {
     fn search_combines_text_filter_and_sort() {
         let db = Db::open_in_memory("test").unwrap();
         let status = default_status(&db);
-        let x = db.create_task(None, "x report", None, status).unwrap();
+        let x = db.create_task(tail(None), "x report", status).unwrap();
         db.set_due(x.id, Some("2026-10-01")).unwrap();
-        let y = db.create_task(None, "y report", None, status).unwrap();
+        let y = db.create_task(tail(None), "y report", status).unwrap();
         db.set_due(y.id, Some("2026-09-20")).unwrap();
-        db.create_task(None, "z report", None, done_status(&db))
+        db.create_task(tail(None), "z report", done_status(&db))
             .unwrap();
-        db.create_task(None, "other", None, status).unwrap();
+        db.create_task(tail(None), "other", status).unwrap();
 
         let titles = search_titles(
             &db,
