@@ -21,6 +21,8 @@ pub struct Args {
 pub enum Error {
     #[error("{0} needs a value")]
     MissingValue(String),
+    #[error("{0} is given more than once")]
+    Repeated(String),
     #[error("unknown argument `{0}` (usage: stask [mcp] [--db PATH] [--config PATH])")]
     Unknown(String),
 }
@@ -44,6 +46,9 @@ pub fn parse(args: impl IntoIterator<Item = String>) -> Result<Args, Error> {
             }
             _ => return Err(Error::Unknown(arg)),
         };
+        if slot.is_some() {
+            return Err(Error::Repeated(arg));
+        }
         let value = args
             .next()
             .ok_or_else(|| Error::MissingValue(arg.clone()))?;
@@ -119,7 +124,8 @@ mod tests {
     }
 
     // Tests that typos are reported instead of silently starting the TUI.
-    // Given: an unknown word, an unknown flag, and a flag missing its value
+    // Given: an unknown word, an unknown flag, a flag missing its value,
+    //        and a flag given twice
     // When: each is parsed
     // Then: each is an error naming the problem
     #[test]
@@ -136,6 +142,10 @@ mod tests {
         assert_eq!(
             parse_strs(&["--db"]),
             Err(Error::MissingValue("--db".to_string()))
+        );
+        assert_eq!(
+            parse_strs(&["--db", "a", "--db", "b"]),
+            Err(Error::Repeated("--db".to_string()))
         );
     }
 }

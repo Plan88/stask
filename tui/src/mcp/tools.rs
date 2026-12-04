@@ -61,6 +61,7 @@ pub struct TaskList {
 }
 
 #[derive(Debug, Clone, Default, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct ListTasksArgs {
     /// List under this task; omit for the whole tree from the roots.
     pub parent_id: Option<i64>,
@@ -73,11 +74,13 @@ pub struct ListTasksArgs {
 }
 
 #[derive(Debug, Clone, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct TaskIdArgs {
     pub id: i64,
 }
 
 #[derive(Debug, Clone, Default, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct SearchTasksArgs {
     /// Text to find in titles and notes (ASCII letters ignore case).
     pub text: Option<String>,
@@ -168,6 +171,9 @@ pub fn list_statuses(db: &Db) -> Result<StatusList, String> {
 }
 
 pub fn list_tasks(db: &Db, args: ListTasksArgs, today: &str) -> Result<TaskList, String> {
+    if args.depth == Some(0) {
+        return Err("depth must be at least 1 (1 = direct children)".to_string());
+    }
     let catalog = catalog(db)?;
     if let Some(parent) = args.parent_id
         && catalog.task(parent).is_none()
@@ -237,12 +243,14 @@ pub const MAX_NODES: usize = 200;
 /// Where a task goes: under `parent_id` at the end (omit both, or give
 /// null, for the top level), or right after the task `after_id`.
 #[derive(Debug, Clone, Default, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct PlacementArg {
     pub parent_id: Option<i64>,
     pub after_id: Option<i64>,
 }
 
 #[derive(Debug, Clone, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct CreateTaskArgs {
     pub title: String,
     /// Where to put it; omit for the end of the top level.
@@ -254,6 +262,7 @@ pub struct CreateTaskArgs {
 }
 
 #[derive(Debug, Clone, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct NodeArg {
     pub title: String,
     /// Index of an earlier node in `nodes` to nest under; omit to place
@@ -265,6 +274,7 @@ pub struct NodeArg {
 }
 
 #[derive(Debug, Clone, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct CreateTasksArgs {
     /// Where the nodes without parent_index go; omit for the top level.
     pub placement: Option<PlacementArg>,
@@ -273,18 +283,21 @@ pub struct CreateTasksArgs {
 }
 
 #[derive(Debug, Clone, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct RenameTaskArgs {
     pub id: i64,
     pub title: String,
 }
 
 #[derive(Debug, Clone, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct SetStatusArgs {
     pub id: i64,
     pub status: StatusRef,
 }
 
 #[derive(Debug, Clone, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct SetDueArgs {
     pub id: i64,
     /// YYYY-MM-DD.
@@ -292,6 +305,7 @@ pub struct SetDueArgs {
 }
 
 #[derive(Debug, Clone, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct SetNoteArgs {
     pub id: i64,
     /// The whole new note (Markdown); replaces the old one.
@@ -299,6 +313,7 @@ pub struct SetNoteArgs {
 }
 
 #[derive(Debug, Clone, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct MoveTaskArgs {
     pub id: i64,
     pub placement: PlacementArg,
@@ -352,6 +367,15 @@ fn new_status(
     }
 }
 
+/// A title as stored: trimmed, and never blank (as in the TUI).
+fn title(raw: &str) -> Result<String, String> {
+    let title = raw.trim();
+    if title.is_empty() {
+        return Err("title must not be blank".to_string());
+    }
+    Ok(title.to_string())
+}
+
 fn statuses(db: &Db) -> Result<Vec<Status>, String> {
     db.list_statuses().map_err(|e| message(&e))
 }
@@ -368,8 +392,9 @@ fn view_of(db: &Db, id: i64) -> Result<TaskView, String> {
 pub fn create_task(db: &Db, args: CreateTaskArgs) -> Result<TaskView, String> {
     let placement = engine_placement(args.placement)?;
     let status = new_status(db, &statuses(db)?, args.status.as_ref(), args.as_category)?;
+    let title = title(&args.title)?;
     let task = db
-        .create_task(placement, &args.title, status)
+        .create_task(placement, &title, status)
         .map_err(|e| message(&e))?;
     view_of(db, task.id)
 }
@@ -386,13 +411,18 @@ pub fn create_tasks(db: &Db, args: CreateTasksArgs) -> Result<CreatedTasks, Stri
     let nodes = args
         .nodes
         .into_iter()
-        .map(|node| {
-            Ok(engine::NewTask {
-                parent: node.parent_index,
-                status_id: new_status(db, &statuses, node.status.as_ref(), node.as_category)?,
-                title: node.title,
-                note: node.note.unwrap_or_default(),
-            })
+        .enumerate()
+        .map(|(index, node)| {
+            let built = (|| {
+                Ok(engine::NewTask {
+                    parent: node.parent_index,
+                    status_id: new_status(db, &statuses, node.status.as_ref(), node.as_category)?,
+                    title: title(&node.title)?,
+                    note: node.note.unwrap_or_default(),
+                })
+            })();
+            // With up to 200 nodes, the agent needs to know which one.
+            built.map_err(|err: String| format!("node {index}: {err}"))
         })
         .collect::<Result<Vec<_>, String>>()?;
     let ids = db.create_tree(placement, &nodes).map_err(|e| message(&e))?;
@@ -417,7 +447,8 @@ fn edit(
 }
 
 pub fn rename_task(db: &Db, args: RenameTaskArgs) -> Result<TaskView, String> {
-    edit(db, args.id, || db.rename_task(args.id, &args.title))
+    let title = title(&args.title)?;
+    edit(db, args.id, || db.rename_task(args.id, &title))
 }
 
 pub fn set_status(db: &Db, args: SetStatusArgs) -> Result<TaskView, String> {
@@ -1021,5 +1052,109 @@ mod tests {
             undo(&Db::open_in_memory("x").unwrap()).unwrap().description,
             None
         );
+    }
+
+    // Tests that misspelled argument keys are refused instead of ignored:
+    // an unknown key inside placement would otherwise read as "top level".
+    // Given: placement and tool arguments with keys the schema lacks
+    // When: they are parsed
+    // Then: parsing fails
+    #[test]
+    fn unknown_argument_keys_are_refused() {
+        let placement =
+            serde_json::from_value::<PlacementArg>(serde_json::json!({ "before_id": 1 }));
+        let move_args = serde_json::from_value::<MoveTaskArgs>(
+            serde_json::json!({ "id": 1, "placement": {}, "extra": true }),
+        );
+        let list_args =
+            serde_json::from_value::<ListTasksArgs>(serde_json::json!({ "parentId": 1 }));
+
+        assert!(placement.is_err());
+        assert!(move_args.is_err());
+        assert!(list_args.is_err());
+    }
+
+    // Tests that a depth of 0 is refused rather than read as 1.
+    // Given: a database with one task
+    // When: list_tasks runs with depth 0
+    // Then: it fails naming depth
+    #[test]
+    fn depth_zero_is_refused() {
+        let db = Db::open_in_memory("test").unwrap();
+        create(&db, "t", None);
+
+        let result = list_tasks(
+            &db,
+            ListTasksArgs {
+                depth: Some(0),
+                ..ListTasksArgs::default()
+            },
+            TODAY,
+        );
+
+        assert!(result.unwrap_err().contains("depth"));
+    }
+
+    // Tests that titles are trimmed and must not be blank, as in the TUI.
+    // Given: an empty database
+    // When: a task is created as "  padded  ", one as "   ", a rename to
+    //       "" is tried, and a tree with a blank second node is sent
+    // Then: the first is stored as "padded"; the others fail, the tree
+    //       error naming node 1, and nothing else is created
+    #[test]
+    fn titles_are_trimmed_and_must_not_be_blank() {
+        let db = Db::open_in_memory("test").unwrap();
+
+        let padded = create(&db, "  padded  ", None);
+        let blank = create_task(
+            &db,
+            CreateTaskArgs {
+                title: "   ".to_string(),
+                placement: None,
+                status: None,
+                as_category: None,
+            },
+        );
+        let renamed = rename_task(
+            &db,
+            RenameTaskArgs {
+                id: padded.id,
+                title: String::new(),
+            },
+        );
+        let tree = create_tasks(
+            &db,
+            CreateTasksArgs {
+                placement: None,
+                nodes: vec![node("ok", None), node(" ", Some(0))],
+            },
+        );
+
+        assert_eq!(padded.title, "padded");
+        assert!(blank.unwrap_err().contains("title"));
+        assert!(renamed.unwrap_err().contains("title"));
+        assert!(tree.unwrap_err().contains("node 1"));
+        assert_eq!(db.list_all().unwrap().len(), 1);
+    }
+
+    // Tests that a bad status in a tree names the node.
+    // Given: an empty database
+    // When: create_tasks gets a second node with an unknown status label
+    // Then: the error starts with "node 1"
+    #[test]
+    fn create_tasks_errors_name_the_node() {
+        let db = Db::open_in_memory("test").unwrap();
+        let mut bad = node("b", None);
+        bad.status = Some(StatusRef::Label("nope".to_string()));
+
+        let result = create_tasks(
+            &db,
+            CreateTasksArgs {
+                placement: None,
+                nodes: vec![node("a", None), bad],
+            },
+        );
+
+        assert!(result.unwrap_err().starts_with("node 1: "));
     }
 }
