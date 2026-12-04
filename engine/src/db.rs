@@ -1170,8 +1170,21 @@ fn undo_triggers_sql(table: &str, key: &str, columns: &[&str]) -> String {
     )
 }
 
+/// Newest `PRAGMA user_version` this code can read and write.
+const SCHEMA_VERSION: i64 = 1;
+
 fn migrate(conn: &Connection) -> Result<(), Error> {
     let version: i64 = conn.query_row("PRAGMA user_version", [], |row| row.get(0))?;
+    if version > SCHEMA_VERSION {
+        // Reported as an existing error variant because adding one to the
+        // exhaustive `Error` would be a semver-breaking change in 1.x.
+        return Err(Error::Sqlite(rusqlite::Error::SqliteFailure(
+            rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_CANTOPEN),
+            Some(format!(
+                "database schema version {version} is newer than this stask supports (max {SCHEMA_VERSION})"
+            )),
+        )));
+    }
     if version < 1 {
         conn.execute_batch(MIGRATION_V1)?;
     }
@@ -1242,6 +1255,124 @@ mod tests {
             )
             .unwrap();
         assert_eq!(count, 1, "table `tasks` should exist");
+    }
+
+    /// Writes the full v1 schema plus `extra_sql`, then stamps the file with
+    /// a schema version newer than this code knows, as a future stask would
+    /// leave it. Starting from real v1 tables means only the version guard
+    /// can make `Db::open` fail.
+    fn create_newer_db(path: &Path, extra_sql: &str) {
+        let conn = Connection::open(path).unwrap();
+        conn.execute_batch(MIGRATION_V1).unwrap();
+        conn.execute_batch(extra_sql).unwrap();
+        conn.execute_batch("PRAGMA user_version = 2").unwrap();
+    }
+
+    fn count_rows(conn: &Connection, table: &str) -> i64 {
+        conn.query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |row| {
+            row.get(0)
+        })
+        .unwrap()
+    }
+
+    // Tests that a database written by a newer schema is rejected unchanged.
+    // Given: a file database holding the full v1 schema, one task, and a
+    //        `marker` table with one row, stamped user_version = 2, so that
+    //        without the version guard Db::open would succeed
+    // When: Db::open is called on it
+    // Then: it fails with Error::Sqlite(SqliteFailure), the file bytes are
+    //       identical to before, and a raw reopen still sees user_version 2,
+    //       the marker row, and the task row
+    #[test]
+    fn open_rejects_newer_schema_without_modifying_db() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("stask.db");
+        create_newer_db(
+            &path,
+            "CREATE TABLE marker(x);
+             INSERT INTO marker (x) VALUES ('future');
+             INSERT INTO tasks (display_order, status_id, title, created_at, updated_at)
+               VALUES (0, 1, 'kept', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z');",
+        );
+        let before = std::fs::read(&path).unwrap();
+
+        let result = Db::open(&path);
+
+        assert!(
+            matches!(
+                result,
+                Err(Error::Sqlite(rusqlite::Error::SqliteFailure(..)))
+            ),
+            "newer schema must be rejected as a SqliteFailure, got: {:?}",
+            result.as_ref().map(|_| ())
+        );
+        drop(result);
+        assert!(
+            std::fs::read(&path).unwrap() == before,
+            "rejected open must not modify the database file"
+        );
+        let conn = Connection::open(&path).unwrap();
+        let version: i64 = conn
+            .query_row("PRAGMA user_version", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(version, 2);
+        assert_eq!(count_rows(&conn, "marker"), 1);
+        assert_eq!(count_rows(&conn, "tasks"), 1);
+    }
+
+    // Tests that the rejection explains which schema version was found.
+    // Given: a file database holding the full v1 schema but stamped
+    //        user_version = 2, so nothing but the version can make open fail
+    // When: Db::open is called on it
+    // Then: it fails with Error::Sqlite carrying a SQLITE_CANTOPEN failure
+    //       whose message contains "version 2" and says it is newer
+    #[test]
+    fn open_newer_schema_error_names_found_version() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("stask.db");
+        create_newer_db(&path, "");
+
+        let result = Db::open(&path);
+
+        match result {
+            Err(Error::Sqlite(rusqlite::Error::SqliteFailure(code, Some(msg)))) => {
+                assert_eq!(code.extended_code, rusqlite::ffi::SQLITE_CANTOPEN);
+                assert!(
+                    msg.contains("version 2"),
+                    "message should name the version: {msg}"
+                );
+                assert!(msg.contains("newer"), "message should say newer: {msg}");
+            }
+            Err(other) => panic!("unexpected error: {other:?}"),
+            Ok(_) => panic!("newer schema must be rejected"),
+        }
+    }
+
+    // Tests the lower edge of the version guard: a database whose version
+    // equals the supported one must still open, with its data intact.
+    // Given: a file database created by Db::open (user_version = 1, the
+    //        supported version) holding one task, then closed
+    // When: Db::open is called on it again
+    // Then: it opens and still lists that task
+    #[test]
+    fn open_accepts_current_schema_version_and_keeps_data() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("stask.db");
+        {
+            let db = Db::open(&path).unwrap();
+            db.create_task(None, "kept", None, default_status(&db))
+                .unwrap();
+        }
+
+        let db = Db::open(&path).unwrap();
+
+        let titles: Vec<String> = db
+            .list_all()
+            .unwrap()
+            .into_iter()
+            .map(|t| t.title)
+            .collect();
+        assert_eq!(titles, ["kept"]);
     }
 
     // Tests that a fresh database is seeded with the stock statuses.
