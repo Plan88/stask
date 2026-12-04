@@ -959,7 +959,7 @@ fn escape_like(text: &str) -> String {
 fn status_not_found(err: rusqlite::Error, id: i64) -> Error {
     match err {
         rusqlite::Error::QueryReturnedNoRows => Error::StatusNotFound(id),
-        other => Error::Sqlite(other),
+        other => other.into(),
     }
 }
 
@@ -1050,7 +1050,7 @@ fn is_in_subtree(conn: &Connection, root: i64, candidate: i64) -> Result<bool, E
 fn task_not_found(err: rusqlite::Error, id: i64) -> Error {
     match err {
         rusqlite::Error::QueryReturnedNoRows => Error::TaskNotFound(id),
-        other => Error::Sqlite(other),
+        other => other.into(),
     }
 }
 
@@ -1176,14 +1176,15 @@ const SCHEMA_VERSION: i64 = 1;
 fn migrate(conn: &Connection) -> Result<(), Error> {
     let version: i64 = conn.query_row("PRAGMA user_version", [], |row| row.get(0))?;
     if version > SCHEMA_VERSION {
-        // Reported as an existing error variant because adding one to the
-        // exhaustive `Error` would be a semver-breaking change in 1.x.
-        return Err(Error::Sqlite(rusqlite::Error::SqliteFailure(
+        // Reported as a sqlite failure because adding an `Error` variant was
+        // a semver-breaking change in 1.x.
+        return Err(rusqlite::Error::SqliteFailure(
             rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_CANTOPEN),
             Some(format!(
                 "database schema version {version} is newer than this stask supports (max {SCHEMA_VERSION})"
             )),
-        )));
+        )
+        .into());
     }
     if version < 1 {
         conn.execute_batch(MIGRATION_V1)?;
@@ -1194,6 +1195,7 @@ fn migrate(conn: &Connection) -> Result<(), Error> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::SqliteError;
 
     fn default_status(db: &Db) -> i64 {
         db.default_status_id().unwrap()
@@ -1301,7 +1303,9 @@ mod tests {
         assert!(
             matches!(
                 result,
-                Err(Error::Sqlite(rusqlite::Error::SqliteFailure(..)))
+                Err(Error::Sqlite(SqliteError(rusqlite::Error::SqliteFailure(
+                    ..
+                ))))
             ),
             "newer schema must be rejected as a SqliteFailure, got: {:?}",
             result.as_ref().map(|_| ())
@@ -1335,7 +1339,7 @@ mod tests {
         let result = Db::open(&path);
 
         match result {
-            Err(Error::Sqlite(rusqlite::Error::SqliteFailure(code, Some(msg)))) => {
+            Err(Error::Sqlite(SqliteError(rusqlite::Error::SqliteFailure(code, Some(msg))))) => {
                 assert_eq!(code.extended_code, rusqlite::ffi::SQLITE_CANTOPEN);
                 assert!(
                     msg.contains("version 2"),

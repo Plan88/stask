@@ -26,10 +26,13 @@ impl std::error::Error for SqliteError {
     }
 }
 
+/// `non_exhaustive` so that new failure kinds can be added in a minor
+/// release; callers must keep a catch-all arm.
 #[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
 pub enum Error {
-    #[error("sqlite error")]
-    Sqlite(#[from] rusqlite::Error),
+    #[error(transparent)]
+    Sqlite(SqliteError),
     /// The referenced task does not exist. Surfaced instead of silently
     /// updating zero rows so callers holding a stale id notice the bug.
     #[error("task {0} not found")]
@@ -69,6 +72,16 @@ pub enum Error {
     /// UndoScopeAlreadyActive.
     #[error("no undo scope is active")]
     UndoScopeNotActive,
+}
+
+// Lets the engine use `?` on rusqlite results. Hidden because it names a
+// rusqlite type: it is not part of the supported API, so updating rusqlite
+// stays a non-breaking change.
+#[doc(hidden)]
+impl From<rusqlite::Error> for Error {
+    fn from(err: rusqlite::Error) -> Self {
+        Self::Sqlite(SqliteError(err))
+    }
 }
 
 #[cfg(test)]
