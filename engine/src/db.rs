@@ -111,6 +111,7 @@ impl Db {
         // FK enforcement is per-connection opt-in in SQLite; the bundled build
         // happens to default it on, but we must not depend on that.
         conn.execute_batch("PRAGMA foreign_keys = ON")?;
+        conn.busy_timeout(BUSY_TIMEOUT)?;
         migrate(&conn)?;
         // After migrate, so that refusing a newer schema leaves the file
         // untouched.
@@ -128,6 +129,10 @@ impl Db {
     /// one undo step. A failure inside rolls the transaction back, which
     /// also discards the undolog entries it wrote (the TEMP log is
     /// transactional like any table), so no half-recorded step can exist.
+    ///
+    /// Actions take their timestamps (`now_timestamp`) inside the closure,
+    /// under the write lock, so that `updated_at` follows commit order even
+    /// when a write had to wait for another process.
     ///
     /// The action returns its value together with the step's description.
     /// Building the description inside the transaction means the titles and
@@ -332,8 +337,8 @@ impl Db {
         after: Option<i64>,
         status_id: i64,
     ) -> Result<Task, Error> {
-        let now = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
         self.with_action(|tx| {
+            let now = now_timestamp();
             let display_order = insert_position(tx, parent_id, after)?;
             let id = insert_task(tx, parent_id, display_order, title, "", status_id, &now)?;
             let task = Task {
@@ -352,8 +357,8 @@ impl Db {
     }
 
     pub fn rename_task(&self, id: i64, title: &str) -> Result<(), Error> {
-        let now = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
         self.with_action(|tx| {
+            let now = now_timestamp();
             let old = task_title(tx, id)?;
             tx.execute(
                 "UPDATE tasks SET title = ?1, updated_at = ?2 WHERE id = ?3",
@@ -367,8 +372,8 @@ impl Db {
     /// `statuses` (FK-enforced).
     pub fn set_status(&self, id: i64, status_id: i64) -> Result<(), Error> {
         use rusqlite::OptionalExtension;
-        let now = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
         self.with_action(|tx| {
+            let now = now_timestamp();
             let title = task_title(tx, id)?;
             // A missing status is reported by the FK check below, not here,
             // so the label lookup must not fail first.
@@ -402,8 +407,8 @@ impl Db {
                 return Err(Error::InvalidDate(date.to_string()));
             }
         }
-        let now = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
         self.with_action(|tx| {
+            let now = now_timestamp();
             let title = task_title(tx, id)?;
             tx.execute(
                 "UPDATE tasks SET due = ?1, updated_at = ?2 WHERE id = ?3",
@@ -415,8 +420,8 @@ impl Db {
 
     /// Replaces the task's whole note, e.g. after an external-editor session.
     pub fn set_note(&self, id: i64, text: &str) -> Result<(), Error> {
-        let now = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
         self.with_action(|tx| {
+            let now = now_timestamp();
             let title = task_title(tx, id)?;
             tx.execute(
                 "UPDATE tasks SET note = ?1, updated_at = ?2 WHERE id = ?3",
@@ -716,8 +721,8 @@ impl Db {
         after: Option<i64>,
         status_id: i64,
     ) -> Result<i64, Error> {
-        let now = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
         self.with_action(|tx| {
+            let now = now_timestamp();
             if let Some(parent_id) = parent_id {
                 ensure_task_exists(tx, parent_id)?;
             }
@@ -762,8 +767,8 @@ impl Db {
         new_parent: Option<i64>,
         after: Option<i64>,
     ) -> Result<(), Error> {
-        let now = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
         self.with_action(|tx| {
+            let now = now_timestamp();
             let title = task_title(tx, id)?;
             let (old_parent, old_order): (Option<i64>, i64) = tx
                 .query_row(
@@ -967,6 +972,11 @@ fn query_all_tasks(conn: &Connection) -> Result<Vec<Task>, Error> {
         .query_map([], task_from_row)?
         .collect::<Result<Vec<_>, _>>()?;
     Ok(tasks)
+}
+
+/// The current time as stored in `created_at` / `updated_at`.
+fn now_timestamp() -> String {
+    chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
 }
 
 /// The task's title, for building action descriptions.
@@ -1237,6 +1247,11 @@ fn enable_wal(conn: &Connection) -> Result<(), Error> {
         }
     }
 }
+
+/// How long a write waits for another process (the TUI, an MCP server) to
+/// release the lock before failing with a busy error. Set explicitly
+/// because rusqlite documents its own default as subject to change.
+const BUSY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 
 /// Newest `PRAGMA user_version` this code can read and write.
 const SCHEMA_VERSION: i64 = 1;
@@ -1602,6 +1617,23 @@ mod tests {
             .unwrap();
         assert!(result.is_ok(), "busy must be tolerated: {result:?}");
         assert_eq!(mode, "delete");
+    }
+
+    // Tests that writes wait a fixed time for another process's lock instead
+    // of relying on rusqlite's default, which it may change.
+    // Given: a freshly opened in-memory database
+    // When: its busy timeout is read back
+    // Then: it is 5000 milliseconds
+    #[test]
+    fn open_sets_a_five_second_busy_timeout() {
+        let db = Db::open_in_memory().unwrap();
+
+        let timeout: i64 = db
+            .conn
+            .query_row("PRAGMA busy_timeout", [], |row| row.get(0))
+            .unwrap();
+
+        assert_eq!(timeout, 5000);
     }
 
     // Tests that a write blocked by another connection's lock reports busy.
