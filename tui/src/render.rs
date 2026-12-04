@@ -17,10 +17,13 @@ pub fn task_line<'a>(
     statuses: &'a [Status],
     today: &str,
 ) -> Line<'a> {
-    let status = statuses.iter().find(|s| s.id == task.status_id);
+    let status = statuses.iter().find(|s| Some(s.id) == task.status_id);
     let (status_text, status_color) = match status {
         Some(status) => (status.label.clone(), parse_color(&status.color)),
-        None => (task.status_id.to_string(), Color::DarkGray),
+        None => (
+            task.status_id.map_or("-".to_string(), |id| id.to_string()),
+            Color::DarkGray,
+        ),
     };
     let mut spans = vec![
         Span::raw(prefix),
@@ -203,7 +206,7 @@ mod tests {
             parent_id: None,
             display_order: 0,
             title: "design".to_string(),
-            status_id,
+            status_id: Some(status_id),
             due: None,
             note: String::new(),
             created_at: String::new(),

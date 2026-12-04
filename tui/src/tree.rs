@@ -114,13 +114,13 @@ pub fn filter_visible_ids(
 fn task_matches_filter(task: &Task, statuses: &[Status], filter: Filter, today: &str) -> bool {
     let kind = statuses
         .iter()
-        .find(|s| s.id == task.status_id)
+        .find(|s| Some(s.id) == task.status_id)
         .map(|s| s.kind)
         .unwrap_or(engine::StatusKind::Open);
     match filter {
         Filter::All => true,
         Filter::Open => kind == engine::StatusKind::Open,
-        Filter::Status(status_id) => task.status_id == status_id,
+        Filter::Status(status_id) => task.status_id == Some(status_id),
         // Stored dates are canonical YYYY-MM-DD (enforced on write), so
         // plain string comparison is a correct date comparison.
         Filter::Overdue => {
@@ -258,7 +258,7 @@ mod tests {
             parent_id,
             display_order,
             title: format!("task {id}"),
-            status_id: 1,
+            status_id: Some(1),
             due: None,
             note: String::new(),
             created_at: String::new(),
@@ -776,7 +776,7 @@ mod tests {
 
     fn task_with_status(id: i64, parent_id: Option<i64>, status_id: i64) -> Task {
         Task {
-            status_id,
+            status_id: Some(status_id),
             ..task(id, parent_id, id)
         }
     }

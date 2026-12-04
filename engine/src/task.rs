@@ -23,7 +23,8 @@ pub struct Task {
     pub parent_id: Option<i64>,
     pub display_order: i64,
     pub title: String,
-    pub status_id: i64,
+    /// None for a plain category: a task that only groups its children.
+    pub status_id: Option<i64>,
     pub due: Option<String>,
     pub note: String,
     pub created_at: String,
