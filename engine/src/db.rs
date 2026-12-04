@@ -120,7 +120,7 @@ impl Db {
         action: impl FnOnce(&rusqlite::Transaction<'_>) -> Result<T, Error>,
     ) -> Result<T, Error> {
         let seq_before = self.max_undolog_seq()?;
-        let tx = self.conn.unchecked_transaction()?;
+        let tx = self.begin_write()?;
         let value = action(&tx)?;
         tx.commit()?;
         let seq_after = self.max_undolog_seq()?;
@@ -136,6 +136,18 @@ impl Db {
             self.redo_stack.borrow_mut().clear();
         }
         Ok(value)
+    }
+
+    /// Starts a transaction that takes the write lock up front. A deferred
+    /// transaction that has already read gets SQLITE_BUSY at once when it
+    /// tries to write while another connection holds the lock, without
+    /// waiting on the busy timeout; taking the lock first makes every write
+    /// wait instead. `new_unchecked` because the methods take `&self`.
+    fn begin_write(&self) -> Result<rusqlite::Transaction<'_>, Error> {
+        Ok(rusqlite::Transaction::new_unchecked(
+            &self.conn,
+            rusqlite::TransactionBehavior::Immediate,
+        )?)
     }
 
     fn max_undolog_seq(&self) -> Result<i64, Error> {
@@ -274,7 +286,7 @@ impl Db {
     /// log range the replay wrote and the ids of the task rows it touched.
     fn replay_step(&self, step: &UndoStep) -> Result<(i64, i64, Vec<i64>), Error> {
         let seq_before = self.max_undolog_seq()?;
-        let tx = self.conn.unchecked_transaction()?;
+        let tx = self.begin_write()?;
         let mut entries: Vec<(i64, String, String, i64)> = {
             let mut stmt =
                 tx.prepare("SELECT seq, sql, tbl, rid FROM undolog WHERE seq BETWEEN ?1 AND ?2")?;
@@ -1360,6 +1372,47 @@ mod tests {
             .unwrap();
 
         assert_eq!(mode, "wal");
+    }
+
+    // Tests that a write waits for another connection's lock instead of
+    // failing. A deferred transaction that reads before writing would get
+    // SQLITE_BUSY at once, without the busy handler, when it tries to
+    // upgrade; move_task reads the row before it writes, so it exercises
+    // exactly that upgrade.
+    // Given: a file database with two root tasks, and a second connection
+    //        holding a write transaction
+    // When: move_task runs on another thread, and the second connection
+    //       commits while it is waiting
+    // Then: move_task succeeds after the lock is released and the two
+    //       tasks have swapped places
+    #[test]
+    fn write_waits_for_other_connection_instead_of_failing_busy() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("stask.db");
+        let db = Db::open(&path).unwrap();
+        let first = db
+            .create_task(None, "first", None, default_status(&db))
+            .unwrap();
+        db.create_task(None, "second", None, default_status(&db))
+            .unwrap();
+        let other = Connection::open(&path).unwrap();
+        other.execute_batch("BEGIN IMMEDIATE").unwrap();
+
+        let writer = std::thread::spawn(move || {
+            let result = db.move_task(first.id, TaskMove::Down);
+            (db, result)
+        });
+        // Gives the writer time to start and block on the lock; if it has not
+        // started yet, the test merely passes without exercising the wait.
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        other.execute_batch("COMMIT").unwrap();
+        let (db, result) = writer.join().unwrap();
+
+        result.expect("move_task must wait for the lock, not fail busy");
+        assert_eq!(
+            titles_of(&db.list_children(None).unwrap()),
+            ["second", "first"]
+        );
     }
 
     // Tests that a write blocked by another connection's lock reports busy.
