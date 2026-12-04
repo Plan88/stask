@@ -74,6 +74,18 @@ pub enum Error {
     UndoScopeNotActive,
 }
 
+impl Error {
+    /// Whether the database was locked by another connection for longer than
+    /// the busy timeout. The operation changed nothing and can be retried.
+    pub fn is_busy(&self) -> bool {
+        matches!(
+            self,
+            Self::Sqlite(SqliteError(rusqlite::Error::SqliteFailure(failure, _)))
+                if failure.code == rusqlite::ErrorCode::DatabaseBusy
+        )
+    }
+}
+
 // Lets the engine use `?` on rusqlite results. Hidden because it names a
 // rusqlite type: it is not part of the supported API, so updating rusqlite
 // stays a non-breaking change.

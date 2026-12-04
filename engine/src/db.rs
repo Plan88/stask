@@ -1324,6 +1324,41 @@ mod tests {
         assert_eq!(count_rows(&conn, "tasks"), 1);
     }
 
+    // Tests that a write blocked by another connection's lock reports busy.
+    // Given: a file database, a second connection holding a write
+    //        transaction on it, and the Db's busy timeout set to zero
+    // When: the Db tries to rename a task
+    // Then: it fails with an error whose is_busy() is true
+    #[test]
+    fn write_blocked_by_other_connection_is_busy() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("stask.db");
+        let db = Db::open(&path).unwrap();
+        let task = db
+            .create_task(None, "t", None, default_status(&db))
+            .unwrap();
+        let other = Connection::open(&path).unwrap();
+        other.execute_batch("BEGIN IMMEDIATE").unwrap();
+        db.conn.busy_timeout(std::time::Duration::ZERO).unwrap();
+
+        let err = db.rename_task(task.id, "renamed").unwrap_err();
+
+        assert!(err.is_busy(), "expected a busy error, got {err:?}");
+    }
+
+    // Tests that ordinary failures are not mistaken for a busy database.
+    // Given: an in-memory database with no task 999
+    // When: rename_task is called on task 999
+    // Then: the TaskNotFound error reports is_busy() == false
+    #[test]
+    fn non_busy_error_is_not_busy() {
+        let db = Db::open_in_memory().unwrap();
+
+        let err = db.rename_task(999, "x").unwrap_err();
+
+        assert!(!err.is_busy());
+    }
+
     // Tests that the rejection explains which schema version was found.
     // Given: a file database holding the full v1 schema but stamped
     //        user_version = 2, so nothing but the version can make open fail
