@@ -2,8 +2,9 @@ use std::path::Path;
 
 use rusqlite::Connection;
 
+use crate::task::tree_summary;
 use crate::{
-    Error, Placement, Query, Rollup, Sort, Status, StatusKind, StatusMove, Task, TaskMove,
+    Error, NewTask, Placement, Query, Rollup, Sort, Status, StatusKind, StatusMove, Task, TaskMove,
     TaskSnapshot, task::SnapshotNode,
 };
 
@@ -301,6 +302,27 @@ impl Db {
     /// so dropping it simply ends the read.
     fn begin_read(&self) -> Result<rusqlite::Transaction<'_>, Error> {
         Ok(self.conn.unchecked_transaction()?)
+    }
+
+    /// Renames who this handle acts for, for the steps it records from now
+    /// on.
+    pub fn set_actor(&mut self, actor: &str) {
+        self.actor = actor.to_string();
+    }
+
+    /// Creates a whole tree of tasks, the roots at `placement`, as one undo
+    /// step. Returns the new ids in the order of `nodes`.
+    pub fn create_tree(&self, placement: Placement, nodes: &[NewTask]) -> Result<Vec<i64>, Error> {
+        if let Some(index) = nodes
+            .iter()
+            .enumerate()
+            .position(|(index, node)| node.parent.is_some_and(|parent| parent >= index))
+        {
+            return Err(Error::InvalidNodeParent { index });
+        }
+        let first_title = nodes.first().map_or("", |node| node.title.as_str());
+        let description = format!("create {}", tree_summary(first_title, nodes.len()));
+        self.with_action(|tx| Ok((insert_tree(tx, placement, nodes)?, description)))
     }
 
     /// A counter that changes whenever another connection commits a change
@@ -869,33 +891,18 @@ impl Db {
         placement: Placement,
         status_id: i64,
     ) -> Result<i64, Error> {
+        let nodes: Vec<NewTask> = snapshot
+            .nodes
+            .iter()
+            .map(|node| NewTask {
+                parent: node.parent,
+                title: node.title.clone(),
+                note: node.note.clone(),
+                status_id: node.had_status.then_some(status_id),
+            })
+            .collect();
         self.with_action(|tx| {
-            let now = now_timestamp();
-            let mut ids: Vec<i64> = Vec::with_capacity(snapshot.nodes.len());
-            // Copies start a fresh sibling group, so each one simply takes
-            // the next order within its parent: 0, 1, 2, ...
-            let mut next_child_order = vec![0i64; snapshot.nodes.len()];
-            // Preorder inserts every parent before its children, which the
-            // parent_id foreign key requires.
-            for node in &snapshot.nodes {
-                let (node_parent, display_order) = match node.parent {
-                    None => place(tx, placement, None)?,
-                    Some(index) => {
-                        let order = next_child_order[index];
-                        next_child_order[index] += 1;
-                        (Some(ids[index]), order)
-                    }
-                };
-                ids.push(insert_task(
-                    tx,
-                    node_parent,
-                    display_order,
-                    &node.title,
-                    &node.note,
-                    node.had_status.then_some(status_id),
-                    &now,
-                )?);
-            }
+            let ids = insert_tree(tx, placement, &nodes)?;
             Ok((ids, format!("paste {}", snapshot.summary())))
         })
         // Indexing relies on the snapshot invariant: snapshot_subtree, its
@@ -1194,6 +1201,48 @@ fn parent_of(conn: &Connection, id: i64) -> Result<Option<i64>, Error> {
         row.get(0)
     })
     .map_err(|e| task_not_found(e, id))
+}
+
+/// Inserts a flat list of new tasks whose parents always come first (the
+/// caller checks; the parent_id foreign key needs it), the parentless ones
+/// at `placement` in list order, and returns their ids in the same order.
+/// Copies start fresh sibling groups, so each child simply takes the next
+/// order within its parent.
+fn insert_tree(
+    conn: &Connection,
+    placement: Placement,
+    nodes: &[NewTask],
+) -> Result<Vec<i64>, Error> {
+    let now = now_timestamp();
+    let mut ids: Vec<i64> = Vec::with_capacity(nodes.len());
+    let mut next_child_order = vec![0i64; nodes.len()];
+    let mut last_root: Option<i64> = None;
+    for node in nodes {
+        let (parent, display_order) = match node.parent {
+            // Each later root goes right after the previous one; placing
+            // them all at `placement` would put them in reverse.
+            None => place(conn, last_root.map_or(placement, Placement::After), None)?,
+            Some(index) => {
+                let order = next_child_order[index];
+                next_child_order[index] += 1;
+                (Some(ids[index]), order)
+            }
+        };
+        let id = insert_task(
+            conn,
+            parent,
+            display_order,
+            &node.title,
+            &node.note,
+            node.status_id,
+            &now,
+        )?;
+        if node.parent.is_none() {
+            last_root = Some(id);
+        }
+        ids.push(id);
+    }
+    Ok(ids)
 }
 
 /// Inserts a fresh task row (no due date, both timestamps `now`) and
@@ -1601,7 +1650,7 @@ fn run_migrations(conn: &Connection, version: i64) -> Result<(), Error> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::Filter;
+    use crate::{Filter, NewTask};
 
     /// Runs a direct write inside an undo step of `db`, as every write
     /// must be; for test set-ups no public method makes.
@@ -5230,6 +5279,106 @@ mod tests {
                 ("e".to_string(), None),
             ]
         );
+    }
+
+    fn new_task(parent: Option<usize>, title: &str, status_id: Option<i64>) -> NewTask {
+        NewTask {
+            parent,
+            title: title.to_string(),
+            note: String::new(),
+            status_id,
+        }
+    }
+
+    // Tests building a tree from a flat list in one step.
+    // Given: nodes [root, a (under root), b (under root), a1 (under a)],
+    //        where root is a category with a note
+    // When: they are created at the root level
+    // Then: the tree has that shape and order, root keeps its note and
+    //       has no status, and one undo removes all four tasks
+    #[test]
+    fn create_tree_builds_nested_tasks_as_one_step() {
+        let db = Db::open_in_memory("test").unwrap();
+        let todo = Some(default_status(&db));
+        let mut root = new_task(None, "root", None);
+        root.note = "plan".to_string();
+        let nodes = [
+            root,
+            new_task(Some(0), "a", todo),
+            new_task(Some(0), "b", todo),
+            new_task(Some(1), "a1", todo),
+        ];
+
+        let ids = db.create_tree(tail(None), &nodes).unwrap();
+
+        let tasks = db.list_all().unwrap();
+        let by_id = |id: i64| tasks.iter().find(|t| t.id == id).unwrap();
+        assert_eq!(ids.len(), 4);
+        assert_eq!(by_id(ids[0]).note, "plan");
+        assert_eq!(by_id(ids[0]).status_id, None);
+        assert_eq!(
+            titles_of(&db.list_children(Some(ids[0])).unwrap()),
+            ["a", "b"]
+        );
+        assert_eq!(by_id(ids[3]).parent_id, Some(ids[1]));
+        let undone = db.undo().unwrap().unwrap();
+        assert_eq!(undone.description, "create \"root\" (4 tasks)");
+        assert!(db.list_all().unwrap().is_empty());
+    }
+
+    // Tests several parentless nodes placed after a sibling: they keep
+    // their list order.
+    // Given: root tasks a and z, and nodes [r1, r2] without parents
+    // When: they are created right after a
+    // Then: the roots read a, r1, r2, z
+    #[test]
+    fn create_tree_keeps_the_order_of_several_roots() {
+        let db = Db::open_in_memory("test").unwrap();
+        let todo = Some(default_status(&db));
+        let a = db.create_task(tail(None), "a", todo).unwrap();
+        db.create_task(tail(None), "z", todo).unwrap();
+        let nodes = [new_task(None, "r1", todo), new_task(None, "r2", todo)];
+
+        db.create_tree(Placement::After(a.id), &nodes).unwrap();
+
+        assert_eq!(
+            titles_of(&db.list_children(None).unwrap()),
+            ["a", "r1", "r2", "z"]
+        );
+    }
+
+    // Tests that a node must come after its parent.
+    // Given: nodes [x (under node 1), y]
+    // When: they are created
+    // Then: it fails with InvalidNodeParent for node 0 and creates nothing
+    #[test]
+    fn create_tree_rejects_a_parent_that_comes_later() {
+        let db = Db::open_in_memory("test").unwrap();
+        let todo = Some(default_status(&db));
+        let nodes = [new_task(Some(1), "x", todo), new_task(None, "y", todo)];
+
+        let result = db.create_tree(tail(None), &nodes);
+
+        assert!(
+            matches!(result, Err(Error::InvalidNodeParent { index: 0 })),
+            "{result:?}"
+        );
+        assert!(db.list_all().unwrap().is_empty());
+    }
+
+    // Tests the actor of a handle can be changed after opening, as the MCP
+    // server does once the client says who it is.
+    // Given: a handle opened as "mcp"
+    // When: its actor is set to "mcp:claude-code" and a task is created
+    // Then: undoing that task names "mcp:claude-code"
+    #[test]
+    fn set_actor_names_later_steps() {
+        let mut db = Db::open_in_memory("mcp").unwrap();
+
+        db.set_actor("mcp:claude-code");
+        db.create_task(tail(None), "t", None).unwrap();
+
+        assert_eq!(db.undo().unwrap().unwrap().actor, "mcp:claude-code");
     }
 
     // Tests that tasks without a status are found like any other.
