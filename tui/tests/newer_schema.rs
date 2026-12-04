@@ -30,20 +30,20 @@ fn read_pipe(pipe: Option<impl Read>) -> String {
 }
 
 // Tests that opening a database from a newer stask is reported readably.
-// Given: a database file stamped with user_version = 2, which this stask
+// Given: a database file stamped with user_version = 999, which this stask
 //        does not know, a fresh config path in a temp directory, and stdin
 //        closed so a wrongly started TUI cannot read keys
 // When: the stask binary is started against it
 // Then: it exits within the deadline with status 1, writes nothing to stdout
 //       (no terminal escape sequences, so it never touched the terminal),
-//       and stderr is exactly the error chain naming the found version
+//       and stderr is exactly one error line naming both versions
 #[test]
-fn newer_schema_error_is_printed_as_error_chain() {
+fn newer_schema_error_is_printed_readably() {
     let dir = tempfile::tempdir().unwrap();
     let db_path = dir.path().join("stask.db");
     let config_path = dir.path().join("config.toml");
     let conn = rusqlite::Connection::open(&db_path).unwrap();
-    conn.execute_batch("PRAGMA user_version = 2").unwrap();
+    conn.execute_batch("PRAGMA user_version = 999").unwrap();
     drop(conn);
 
     let mut child = Command::new(env!("CARGO_BIN_EXE_stask"))
@@ -66,10 +66,6 @@ fn newer_schema_error_is_printed_as_error_chain() {
     assert_eq!(stdout, "");
     assert_eq!(
         stderr,
-        concat!(
-            "error: sqlite error\n",
-            "  caused by: database schema version 2 is newer than this stask supports (max 1)\n",
-            "  caused by: Error code 14: unable to open database file\n",
-        )
+        "error: database schema version 999 is newer than this stask supports (max 1)\n"
     );
 }

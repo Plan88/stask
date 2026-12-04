@@ -1259,15 +1259,10 @@ const SCHEMA_VERSION: i64 = 1;
 fn migrate(conn: &Connection) -> Result<(), Error> {
     let version: i64 = conn.query_row("PRAGMA user_version", [], |row| row.get(0))?;
     if version > SCHEMA_VERSION {
-        // Reported as a sqlite failure because adding an `Error` variant was
-        // a semver-breaking change in 1.x.
-        return Err(rusqlite::Error::SqliteFailure(
-            rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_CANTOPEN),
-            Some(format!(
-                "database schema version {version} is newer than this stask supports (max {SCHEMA_VERSION})"
-            )),
-        )
-        .into());
+        return Err(Error::UnsupportedSchema {
+            found: version,
+            supported: SCHEMA_VERSION,
+        });
     }
     if version == SCHEMA_VERSION {
         // Nothing to write, so no transaction: read-only files still open.
@@ -1296,7 +1291,6 @@ fn run_migrations(conn: &Connection, version: i64) -> Result<(), Error> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::SqliteError;
 
     fn default_status(db: &Db) -> i64 {
         db.default_status_id().unwrap()
@@ -1368,7 +1362,8 @@ mod tests {
         let conn = Connection::open(path).unwrap();
         conn.execute_batch(MIGRATION_V1).unwrap();
         conn.execute_batch(extra_sql).unwrap();
-        conn.execute_batch("PRAGMA user_version = 2").unwrap();
+        conn.execute_batch(&format!("PRAGMA user_version = {}", SCHEMA_VERSION + 1))
+            .unwrap();
     }
 
     fn count_rows(conn: &Connection, table: &str) -> i64 {
@@ -1380,12 +1375,12 @@ mod tests {
 
     // Tests that a database written by a newer schema is rejected unchanged.
     // Given: a file database holding the full v1 schema, one task, and a
-    //        `marker` table with one row, stamped user_version = 2, so that
-    //        without the version guard Db::open would succeed
+    //        `marker` table with one row, stamped one version newer than
+    //        SCHEMA_VERSION
     // When: Db::open is called on it
-    // Then: it fails with Error::Sqlite(SqliteFailure), the file bytes are
-    //       identical to before, and a raw reopen still sees user_version 2,
-    //       the marker row, and the task row
+    // Then: it fails with UnsupportedSchema, the file bytes are identical to
+    //       before, and a raw reopen still sees the newer version, the
+    //       marker row, and the task row
     #[test]
     fn open_rejects_newer_schema_without_modifying_db() {
         let dir = tempfile::tempdir().unwrap();
@@ -1402,13 +1397,8 @@ mod tests {
         let result = Db::open(&path);
 
         assert!(
-            matches!(
-                result,
-                Err(Error::Sqlite(SqliteError(rusqlite::Error::SqliteFailure(
-                    ..
-                ))))
-            ),
-            "newer schema must be rejected as a SqliteFailure, got: {:?}",
+            matches!(result, Err(Error::UnsupportedSchema { .. })),
+            "newer schema must be rejected, got: {:?}",
             result.as_ref().map(|_| ())
         );
         drop(result);
@@ -1420,7 +1410,7 @@ mod tests {
         let version: i64 = conn
             .query_row("PRAGMA user_version", [], |row| row.get(0))
             .unwrap();
-        assert_eq!(version, 2);
+        assert_eq!(version, SCHEMA_VERSION + 1);
         assert_eq!(count_rows(&conn, "marker"), 1);
         assert_eq!(count_rows(&conn, "tasks"), 1);
     }
@@ -1797,32 +1787,32 @@ mod tests {
         write.unwrap();
     }
 
-    // Tests that the rejection explains which schema version was found.
-    // Given: a file database holding the full v1 schema but stamped
-    //        user_version = 2, so nothing but the version can make open fail
+    // Tests that the rejection names the version found and the one supported.
+    // Given: a file database holding the full v1 schema but stamped one
+    //        version newer than SCHEMA_VERSION
     // When: Db::open is called on it
-    // Then: it fails with Error::Sqlite carrying a SQLITE_CANTOPEN failure
-    //       whose message contains "version 2" and says it is newer
+    // Then: it fails with UnsupportedSchema carrying both versions, and its
+    //       message names them and says the database is newer
     #[test]
-    fn open_newer_schema_error_names_found_version() {
+    fn open_newer_schema_error_names_both_versions() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("stask.db");
         create_newer_db(&path, "");
 
-        let result = Db::open(&path);
+        let err = Db::open(&path).map(|_| ()).unwrap_err();
 
-        match result {
-            Err(Error::Sqlite(SqliteError(rusqlite::Error::SqliteFailure(code, Some(msg))))) => {
-                assert_eq!(code.extended_code, rusqlite::ffi::SQLITE_CANTOPEN);
-                assert!(
-                    msg.contains("version 2"),
-                    "message should name the version: {msg}"
-                );
-                assert!(msg.contains("newer"), "message should say newer: {msg}");
-            }
-            Err(other) => panic!("unexpected error: {other:?}"),
-            Ok(_) => panic!("newer schema must be rejected"),
-        }
+        let newer = SCHEMA_VERSION + 1;
+        assert!(
+            matches!(err, Error::UnsupportedSchema { found, supported }
+                if found == newer && supported == SCHEMA_VERSION),
+            "got {err:?}"
+        );
+        assert_eq!(
+            err.to_string(),
+            format!(
+                "database schema version {newer} is newer than this stask supports (max {SCHEMA_VERSION})"
+            )
+        );
     }
 
     // Tests the lower edge of the version guard: a database whose version

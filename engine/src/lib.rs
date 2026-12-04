@@ -63,6 +63,10 @@ pub enum Error {
     /// the default elsewhere before deleting this row.
     #[error("the default status cannot be deleted")]
     CannotDeleteDefaultStatus,
+    /// The database was migrated by a newer stask. Opening it is refused
+    /// before anything is written, so the newer version can still use it.
+    #[error("database schema version {found} is newer than this stask supports (max {supported})")]
+    UnsupportedSchema { found: i64, supported: i64 },
     /// Undo scopes do not nest. Opening a second one would silently make the
     /// matching end fold edits from the wrong boundary, so it fails loudly
     /// at the call that broke the pairing.
