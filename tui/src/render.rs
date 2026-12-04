@@ -51,11 +51,18 @@ pub fn task_line<'a>(
 /// Builds the status-select candidate line straight from the status list,
 /// e.g. `t Todo  r Ready  d Doing`. The statuses are the single source
 /// of truth for these keys, so the display can never drift from what the
-/// keys actually do.
-pub fn status_menu_line(statuses: &[Status]) -> String {
-    statuses
-        .iter()
-        .map(|status| format!("{} {}", status.key, status.label))
+/// keys actually do. `none_key` is the key currently bound to clearing the
+/// status (from the keymap, for the same reason); it leads the line, as
+/// "none" leads the J/K cycle.
+pub fn status_menu_line(statuses: &[Status], none_key: Option<&str>) -> String {
+    none_key
+        .map(|key| format!("{key} none"))
+        .into_iter()
+        .chain(
+            statuses
+                .iter()
+                .map(|status| format!("{} {}", status.key, status.label)),
+        )
         .collect::<Vec<_>>()
         .join("  ")
 }
@@ -321,9 +328,25 @@ mod tests {
     fn status_menu_line_lists_key_and_label_per_status() {
         let statuses = seeded_statuses();
 
-        let line = status_menu_line(&statuses);
+        let line = status_menu_line(&statuses, None);
 
         assert_eq!(line, "t Todo  r Ready  d Doing  x Done  c Cancelled");
+    }
+
+    // Tests that the "none" choice leads the status menu under its key.
+    // Given: the five seeded statuses, and "none" bound to "-" or to "n"
+    // When: the menu line is built
+    // Then: it starts with "<key> none", the place "none" takes in the
+    //       J/K cycle, followed by the statuses
+    #[test]
+    fn status_menu_line_leads_with_the_none_key() {
+        let statuses = seeded_statuses();
+
+        assert_eq!(
+            status_menu_line(&statuses, Some("-")),
+            "- none  t Todo  r Ready  d Doing  x Done  c Cancelled"
+        );
+        assert!(status_menu_line(&statuses, Some("n")).starts_with("n none  t Todo"));
     }
 
     // Tests the filter-menu candidate line.

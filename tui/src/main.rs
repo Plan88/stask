@@ -1486,7 +1486,13 @@ fn draw(frame: &mut ratatui::Frame, app: &mut App) {
     }
     if let Mode::StatusSelect { .. } = &app.mode {
         frame.render_widget(
-            Paragraph::new(render::status_menu_line(&app.statuses)),
+            Paragraph::new(render::status_menu_line(
+                &app.statuses,
+                app.keymap
+                    .binding_for(command::Context::StatusSelect, id::STATUS_CLEAR)
+                    .map(keyspec::format_seq)
+                    .as_deref(),
+            )),
             input_area,
         );
     }
