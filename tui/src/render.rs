@@ -72,13 +72,19 @@ pub fn status_menu_line(statuses: &[Status], none_key: Option<&str>) -> String {
 /// status-select menu). The fixed keys win over a status that happens to
 /// use the same letter, matching how the menu resolves key presses.
 pub fn filter_menu_line(statuses: &[Status]) -> String {
-    let mut entries = vec!["a all".to_string(), "o open".to_string()];
+    use crate::query_view::{FILTER_KEYS_AFTER_STATUSES, FILTER_KEYS_BEFORE_STATUSES, filter_name};
+    let fixed = |keys: &[(char, engine::Filter)]| -> Vec<String> {
+        keys.iter()
+            .map(|(key, filter)| format!("{key} {}", filter_name(*filter, statuses)))
+            .collect()
+    };
+    let mut entries = fixed(&FILTER_KEYS_BEFORE_STATUSES);
     entries.extend(
         statuses
             .iter()
             .map(|status| format!("{} {}", status.key, status.label)),
     );
-    entries.push("! overdue".to_string());
+    entries.extend(fixed(&FILTER_KEYS_AFTER_STATUSES));
     entries.join("  ")
 }
 

@@ -29,20 +29,31 @@ pub fn sort_from_key(key: char) -> Option<Sort> {
         .map(|(_, sort)| *sort)
 }
 
+/// Fixed one-key choices of the filter menu, listed before the per-status
+/// entries. With FILTER_KEYS_AFTER_STATUSES, the single source for both the
+/// menu display and the key resolution, so they can never drift apart.
+pub const FILTER_KEYS_BEFORE_STATUSES: [(char, Filter); 2] =
+    [('a', Filter::All), ('o', Filter::Open)];
+
+/// Fixed one-key choices listed after the per-status entries.
+pub const FILTER_KEYS_AFTER_STATUSES: [(char, Filter); 1] = [('!', Filter::Overdue)];
+
 /// Resolves a filter-menu key press: the fixed choices first, then one key
 /// per status (from the status definitions, like the status-select menu).
-/// The fixed keys win over a status that happens to use the same letter,
-/// matching the order the menu displays them in. None for unbound keys.
+/// The fixed keys win over a status that happens to use the same letter.
+/// None for unbound keys.
 pub fn filter_from_key(statuses: &[Status], key: char) -> Option<Filter> {
-    match key {
-        'a' => Some(Filter::All),
-        'o' => Some(Filter::Open),
-        '!' => Some(Filter::Overdue),
-        _ => statuses
-            .iter()
-            .find(|status| status.key == key)
-            .map(|status| Filter::Status(status.id)),
-    }
+    FILTER_KEYS_BEFORE_STATUSES
+        .iter()
+        .chain(&FILTER_KEYS_AFTER_STATUSES)
+        .find(|(k, _)| *k == key)
+        .map(|(_, filter)| *filter)
+        .or_else(|| {
+            statuses
+                .iter()
+                .find(|status| status.key == key)
+                .map(|status| Filter::Status(status.id))
+        })
 }
 
 /// Which part of the query view currently receives keys.
