@@ -66,6 +66,6 @@ fn newer_schema_error_is_printed_readably() {
     assert_eq!(stdout, "");
     assert_eq!(
         stderr,
-        "error: database schema version 999 is newer than this stask supports (max 1)\n"
+        "error: database schema version 999 is newer than this stask supports (max 2)\n"
     );
 }

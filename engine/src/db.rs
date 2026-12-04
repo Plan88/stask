@@ -42,6 +42,49 @@ CREATE INDEX idx_tasks_parent ON tasks(parent_id, display_order);
 PRAGMA user_version = 1;
 ";
 
+/// Rebuilds both tables (SQLite's 12-step procedure, run with foreign keys
+/// off by `migrate`):
+/// - `id` becomes AUTOINCREMENT, so a deleted id is never handed out again
+///   and history that names rows by id cannot hit a newer row. Copying the
+///   rows sets `sqlite_sequence` to the highest id.
+/// - `tasks.status_id` loses NOT NULL, so a task can be a plain category.
+///
+/// Like MIGRATION_V1, it runs inside `migrate`'s transaction.
+const MIGRATION_V2: &str = "
+CREATE TABLE statuses_v2 (
+  id            INTEGER PRIMARY KEY AUTOINCREMENT,
+  label         TEXT    NOT NULL,
+  kind          TEXT    NOT NULL,
+  color         TEXT    NOT NULL,
+  key           TEXT    NOT NULL,
+  display_order INTEGER NOT NULL,
+  is_default    INTEGER NOT NULL DEFAULT 0
+);
+INSERT INTO statuses_v2 (id, label, kind, color, key, display_order, is_default)
+  SELECT id, label, kind, color, key, display_order, is_default FROM statuses;
+
+CREATE TABLE tasks_v2 (
+  id            INTEGER PRIMARY KEY AUTOINCREMENT,
+  parent_id     INTEGER REFERENCES tasks(id) ON DELETE CASCADE,
+  display_order INTEGER NOT NULL,
+  status_id     INTEGER REFERENCES statuses(id),
+  title         TEXT    NOT NULL,
+  due           TEXT,
+  note          TEXT    NOT NULL DEFAULT '',
+  created_at    TEXT    NOT NULL,
+  updated_at    TEXT    NOT NULL
+);
+INSERT INTO tasks_v2 (id, parent_id, display_order, status_id, title, due, note, created_at, updated_at)
+  SELECT id, parent_id, display_order, status_id, title, due, note, created_at, updated_at FROM tasks;
+
+DROP TABLE tasks;
+DROP TABLE statuses;
+ALTER TABLE statuses_v2 RENAME TO statuses;
+ALTER TABLE tasks_v2 RENAME TO tasks;
+CREATE INDEX idx_tasks_parent ON tasks(parent_id, display_order);
+PRAGMA user_version = 2;
+";
+
 /// One undoable user action: the closed, mutually disjoint ranges of undolog
 /// entries it wrote, plus a human-readable description shown when it is
 /// undone or redone. A plain action writes a single range; closing an undo
@@ -1254,7 +1297,7 @@ fn enable_wal(conn: &Connection) -> Result<(), Error> {
 const BUSY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 
 /// Newest `PRAGMA user_version` this code can read and write.
-const SCHEMA_VERSION: i64 = 1;
+const SCHEMA_VERSION: i64 = 2;
 
 fn migrate(conn: &Connection) -> Result<(), Error> {
     let version: i64 = conn.query_row("PRAGMA user_version", [], |row| row.get(0))?;
@@ -1283,6 +1326,18 @@ fn run_migrations(conn: &Connection, version: i64) -> Result<(), Error> {
     let tx = conn.unchecked_transaction()?;
     if version < 1 {
         tx.execute_batch(MIGRATION_V1)?;
+    }
+    if version < 2 {
+        tx.execute_batch(MIGRATION_V2)?;
+        // Foreign keys are off during the rebuild, so check them before
+        // committing; returning early rolls everything back.
+        let violations: i64 =
+            tx.query_row("SELECT COUNT(*) FROM pragma_foreign_key_check", [], |row| {
+                row.get(0)
+            })?;
+        if violations > 0 {
+            return Err(Error::MigrationFailed { violations });
+        }
     }
     tx.commit()?;
     Ok(())
@@ -1329,19 +1384,20 @@ mod tests {
         assert_eq!(count, 0, "no task row must be left behind");
     }
 
-    // Tests that opening a fresh database applies migration v1.
+    // Tests that opening a fresh database applies every migration.
     // Given: a brand-new in-memory database
     // When: Db::open_in_memory is called
-    // Then: user_version is 1 and the tasks table exists
+    // Then: user_version is the latest schema version and the tasks table
+    //       exists
     #[test]
-    fn open_migrates_fresh_db_to_v1() {
+    fn open_migrates_fresh_db_to_latest() {
         let db = Db::open_in_memory().unwrap();
 
         let version: i64 = db
             .conn
             .query_row("PRAGMA user_version", [], |row| row.get(0))
             .unwrap();
-        assert_eq!(version, 1);
+        assert_eq!(version, SCHEMA_VERSION);
 
         let count: i64 = db
             .conn
@@ -1371,6 +1427,156 @@ mod tests {
             row.get(0)
         })
         .unwrap()
+    }
+
+    /// Creates a schema-v1 database file, as stask 1.x left it, then runs
+    /// `extra_sql` on it with foreign keys off so tests can plant any row.
+    fn create_v1_db(path: &Path, extra_sql: &str) {
+        let conn = Connection::open(path).unwrap();
+        conn.execute_batch(MIGRATION_V1).unwrap();
+        conn.execute_batch("PRAGMA foreign_keys = OFF").unwrap();
+        conn.execute_batch(extra_sql).unwrap();
+    }
+
+    /// Every column of every row of `table`, rendered as text in id order,
+    /// so two schema versions' contents can be compared directly.
+    fn dump_rows(conn: &Connection, table: &str) -> Vec<Vec<String>> {
+        let mut stmt = conn
+            .prepare(&format!("SELECT * FROM {table} ORDER BY id"))
+            .unwrap();
+        let columns = stmt.column_count();
+        stmt.query_map([], |row| {
+            (0..columns)
+                .map(|i| {
+                    let value: rusqlite::types::Value = row.get(i)?;
+                    Ok(format!("{value:?}"))
+                })
+                .collect()
+        })
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap()
+    }
+
+    // Tests that migrating a v1 database to v2 keeps every value.
+    // Given: a v1 database with a custom status, a parent task and a child
+    //        task carrying a note, a due date, a non-default status and
+    //        fixed timestamps
+    // When: Db::open migrates it
+    // Then: user_version is 2, and every column of every status and task
+    //       row is unchanged, ids included
+    #[test]
+    fn migration_to_v2_keeps_all_rows() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("stask.db");
+        create_v1_db(
+            &path,
+            "INSERT INTO statuses (id, label, kind, color, key, display_order, is_default)
+               VALUES (9, 'Waiting', 'open', 'blue', 'w', 5, 0);
+             INSERT INTO tasks (id, parent_id, display_order, status_id, title, due, note, created_at, updated_at)
+               VALUES (3, NULL, 0, 1, 'parent', NULL, '', '2026-01-01T00:00:00Z', '2026-01-02T00:00:00Z'),
+                      (7, 3, 0, 9, 'child', '2026-02-03', 'a note', '2026-01-03T00:00:00Z', '2026-01-04T00:00:00Z');",
+        );
+        let (statuses_before, tasks_before) = {
+            let conn = Connection::open(&path).unwrap();
+            (dump_rows(&conn, "statuses"), dump_rows(&conn, "tasks"))
+        };
+
+        let db = Db::open(&path).unwrap();
+
+        let version: i64 = db
+            .conn
+            .query_row("PRAGMA user_version", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(version, 2);
+        assert_eq!(dump_rows(&db.conn, "statuses"), statuses_before);
+        assert_eq!(dump_rows(&db.conn, "tasks"), tasks_before);
+    }
+
+    // Tests that ids are never reused after the migration. Undo history
+    // refers to rows by id, so a reused id would make it hit the wrong row.
+    // Given: a migrated v1 database holding tasks 1 and 2, and a custom
+    //        status that has the highest status id
+    // When: the task and the status with the highest ids are deleted and
+    //       a new task and a new status are created
+    // Then: the new rows get ids above the deleted ones
+    #[test]
+    fn ids_are_not_reused_after_migration_to_v2() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("stask.db");
+        create_v1_db(
+            &path,
+            "INSERT INTO statuses (id, label, kind, color, key, display_order, is_default)
+               VALUES (9, 'Waiting', 'open', 'blue', 'w', 5, 0);
+             INSERT INTO tasks (id, parent_id, display_order, status_id, title, note, created_at, updated_at)
+               VALUES (1, NULL, 0, 1, 'a', '', '', ''), (2, NULL, 1, 1, 'b', '', '', '');",
+        );
+        let db = Db::open(&path).unwrap();
+
+        db.delete_subtree(2).unwrap();
+        db.delete_status(9).unwrap();
+        let task = db
+            .create_task(None, "new", None, default_status(&db))
+            .unwrap();
+        let status = db
+            .create_status("New", StatusKind::Open, "red", 'n')
+            .unwrap();
+
+        assert!(task.id > 2, "task id {} was reused", task.id);
+        assert!(status.id > 9, "status id {} was reused", status.id);
+    }
+
+    // Tests that the v2 schema lets a task have no status.
+    // Given: a database opened at the latest version
+    // When: a task row with status_id NULL is inserted directly in SQL
+    // Then: the insert succeeds and the row reads back with a NULL status
+    #[test]
+    fn v2_schema_accepts_tasks_without_status() {
+        let db = Db::open_in_memory().unwrap();
+
+        db.conn
+            .execute(
+                "INSERT INTO tasks (parent_id, display_order, status_id, title, created_at, updated_at)
+                 VALUES (NULL, 0, NULL, 'category', '', '')",
+                [],
+            )
+            .unwrap();
+
+        let status: Option<i64> = db
+            .conn
+            .query_row("SELECT status_id FROM tasks", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(status, None);
+    }
+
+    // Tests that a v1 database whose rows break a foreign key is not
+    // migrated at all, so nothing is lost and the user can fix it by hand.
+    // Given: a v1 database holding a task whose status 999 does not exist
+    // When: Db::open tries to migrate it
+    // Then: it fails with MigrationFailed reporting one violation, and the
+    //       file is still at user_version 1 with the task row intact
+    #[test]
+    fn migration_with_foreign_key_violation_fails_and_keeps_v1() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("stask.db");
+        create_v1_db(
+            &path,
+            "INSERT INTO tasks (id, parent_id, display_order, status_id, title, note, created_at, updated_at)
+               VALUES (1, NULL, 0, 999, 'orphan', '', '', '');",
+        );
+
+        let err = Db::open(&path).map(|_| ()).unwrap_err();
+
+        assert!(
+            matches!(err, Error::MigrationFailed { violations: 1 }),
+            "got {err:?}"
+        );
+        let conn = Connection::open(&path).unwrap();
+        let version: i64 = conn
+            .query_row("PRAGMA user_version", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(version, 1);
+        assert_eq!(count_rows(&conn, "tasks"), 1);
     }
 
     // Tests that a database written by a newer schema is rejected unchanged.
@@ -1587,7 +1793,8 @@ mod tests {
     // Tests that a read-only database file that is not in WAL mode still
     // opens. Switching to WAL has to write the file header, which a
     // read-only file refuses; stask 1.x opened such files for browsing.
-    // Given: a v1 database in rollback-journal mode, made read-only
+    // Given: a database at the latest schema version in rollback-journal
+    //        mode, made read-only
     // When: Db::open is called on it and its tasks are listed
     // Then: both succeed and the file stays in "delete" journal mode
     #[test]
@@ -1597,7 +1804,9 @@ mod tests {
         let path = dir.path().join("stask.db");
         Connection::open(&path)
             .unwrap()
-            .execute_batch(MIGRATION_V1)
+            .execute_batch(&format!(
+                "PRAGMA foreign_keys = OFF; {MIGRATION_V1} {MIGRATION_V2}"
+            ))
             .unwrap();
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o444)).unwrap();
 
@@ -1817,8 +2026,8 @@ mod tests {
 
     // Tests the lower edge of the version guard: a database whose version
     // equals the supported one must still open, with its data intact.
-    // Given: a file database created by Db::open (user_version = 1, the
-    //        supported version) holding one task, then closed
+    // Given: a file database created by Db::open (at the supported
+    //        version) holding one task, then closed
     // When: Db::open is called on it again
     // Then: it opens and still lists that task
     #[test]

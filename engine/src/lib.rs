@@ -67,6 +67,11 @@ pub enum Error {
     /// before anything is written, so the newer version can still use it.
     #[error("database schema version {found} is newer than this stask supports (max {supported})")]
     UnsupportedSchema { found: i64, supported: i64 },
+    /// Migrating to a newer schema found rows that break a foreign key, so
+    /// the migration was rolled back and the database left untouched. The
+    /// rows have to be fixed by hand (see `PRAGMA foreign_key_check`).
+    #[error("cannot migrate the database: {violations} row(s) reference missing tasks or statuses")]
+    MigrationFailed { violations: i64 },
     /// Undo scopes do not nest. Opening a second one would silently make the
     /// matching end fold edits from the wrong boundary, so it fails loudly
     /// at the call that broke the pairing.
