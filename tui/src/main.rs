@@ -1,3 +1,4 @@
+mod cli;
 mod color;
 mod command;
 mod config;
@@ -38,17 +39,24 @@ const NOTE_PANE_MIN_LINES: usize = 8;
 const NOTE_PANE_MAX_LINES: usize = 20;
 
 fn main() -> Result<(), Box<dyn Error>> {
+    let args = match cli::parse(std::env::args().skip(1)) {
+        Ok(args) => args,
+        Err(err) => {
+            eprint_error_chain(&err);
+            std::process::exit(2);
+        }
+    };
     // The config may name the database, so it is read first. A broken config
     // or an unresolvable path is a user mistake, not a crash: explain the
     // whole cause chain and stop before touching the terminal state.
-    let config = match load_config() {
+    let config = match load_config(&args) {
         Ok(config) => config,
         Err(err) => {
             eprint_error_chain(&err);
             std::process::exit(1);
         }
     };
-    let db_path = match resolve_db_path(&config) {
+    let db_path = match resolve_db_path(&args, &config) {
         Ok(path) => path,
         Err(err) => {
             eprint_error_chain(&err);
@@ -70,9 +78,9 @@ fn main() -> Result<(), Box<dyn Error>> {
     result
 }
 
-fn load_config() -> Result<config::Config, config::Error> {
-    let path = match parse_path_flag("--config") {
-        Some(path) => path,
+fn load_config(args: &cli::Args) -> Result<config::Config, config::Error> {
+    let path = match &args.config {
+        Some(path) => path.clone(),
         None => config::default_path()?,
     };
     config::load_or_init(&path)
@@ -80,8 +88,8 @@ fn load_config() -> Result<config::Config, config::Error> {
 
 /// Resolves the database path and makes sure its directory exists, so a
 /// first run on a fresh machine just works.
-fn resolve_db_path(config: &config::Config) -> Result<PathBuf, config::Error> {
-    let path = config::db_path(parse_path_flag("--db"), config.db_path.as_deref())?;
+fn resolve_db_path(args: &cli::Args, config: &config::Config) -> Result<PathBuf, config::Error> {
+    let path = config::db_path(args.db.clone(), config.db_path.as_deref())?;
     config::ensure_db_dir(&path)?;
     Ok(path)
 }
@@ -95,16 +103,6 @@ fn eprint_error_chain(err: &dyn Error) {
         eprintln!("  caused by: {cause}");
         source = cause.source();
     }
-}
-
-fn parse_path_flag(name: &str) -> Option<PathBuf> {
-    let mut args = std::env::args().skip(1);
-    while let Some(arg) = args.next() {
-        if arg == name {
-            return args.next().map(PathBuf::from);
-        }
-    }
-    None
 }
 
 /// What submitting the input line should do. Decided when the input opens,
