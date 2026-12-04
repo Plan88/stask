@@ -8,7 +8,7 @@ pub use db::{Db, Snapshot, UndoOutcome};
 pub use query::{Filter, Query, Sort};
 pub use rollup::Rollup;
 pub use status::{Status, StatusKind, StatusMove};
-pub use task::{Placement, Task, TaskMove, TaskSnapshot};
+pub use task::{NewTask, Placement, Task, TaskMove, TaskSnapshot};
 
 /// A failure reported by SQLite. Opaque so that the rusqlite version stays
 /// out of the public API: updating rusqlite must not force a major release.
@@ -49,6 +49,10 @@ pub enum Error {
     /// Placement::After(id))`).
     #[error("task {0} cannot be placed after itself")]
     InvalidPlacement(i64),
+    /// A node of `Db::create_tree` names as its parent a node that does not
+    /// come before it.
+    #[error("node {index} must name an earlier node as its parent")]
+    InvalidNodeParent { index: usize },
     /// Due dates must be real calendar days written exactly as YYYY-MM-DD.
     /// The canonical form is enforced on write so stored dates compare
     /// correctly as plain strings (ordering, overdue checks).
@@ -118,6 +122,7 @@ impl Error {
             | Self::StatusNotFound(_)
             | Self::CycleDetected { .. }
             | Self::InvalidPlacement(_)
+            | Self::InvalidNodeParent { .. }
             | Self::InvalidDate(_)
             | Self::StatusInUse { .. }
             | Self::CannotDeleteLastStatus

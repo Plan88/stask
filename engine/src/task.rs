@@ -17,6 +17,18 @@ pub enum Placement {
     After(i64),
 }
 
+/// One task of a tree created in one step (`Db::create_tree`). The tree is
+/// a flat list: `parent` is the index of an earlier entry, or None for a
+/// task placed at the tree's placement.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NewTask {
+    pub parent: Option<usize>,
+    pub title: String,
+    pub note: String,
+    /// None makes a category.
+    pub status_id: Option<i64>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Task {
     pub id: i64,
@@ -49,10 +61,16 @@ impl TaskSnapshot {
     /// for one task or `"a" (3 tasks)` for a subtree.
     pub fn summary(&self) -> String {
         let title = self.nodes.first().map_or("", |root| root.title.as_str());
-        match self.nodes.len() {
-            0 | 1 => format!("\"{title}\""),
-            count => format!("\"{title}\" ({count} tasks)"),
-        }
+        tree_summary(title, self.nodes.len())
+    }
+}
+
+/// Names a group of tasks by its first title, e.g. `"a"` for one task or
+/// `"a" (3 tasks)`.
+pub(crate) fn tree_summary(first_title: &str, count: usize) -> String {
+    match count {
+        0 | 1 => format!("\"{first_title}\""),
+        count => format!("\"{first_title}\" ({count} tasks)"),
     }
 }
 
