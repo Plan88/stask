@@ -116,7 +116,7 @@ essentials:
 | `p` / `P` | Paste the yanked copy as the next sibling / last subtask |
 | `s` | Set status (one key per status; `-` removes the status, making the task a category) |
 | `J` / `K` | Cycle status forward / backward (no status comes before the first status) |
-| `t` | Set due date (`YYYY-MM-DD`) |
+| `t` | Set due date on a month calendar (see below) |
 | `e` | Edit note in `$EDITOR` |
 | `Ctrl-j` / `Ctrl-k` | Move task down / up among siblings |
 | `>` / `<` | Indent / outdent |
@@ -128,6 +128,11 @@ essentials:
 | `\` | Toggle the footer hints |
 | `?` | Help |
 | `q` | Quit |
+
+In the due-date calendar: `h` / `l` move a day, `j` / `k` a week (arrow keys
+work too), `H` / `L` a month, `.` jumps to today, `Enter` sets the date, `-`
+removes the due date, `i` switches to typing a date (`YYYY-MM-DD`), and `Esc`
+cancels.
 
 In the search view: type to search incrementally, `Enter` on a result jumps
 to it in the tree, `y` yanks it for pasting in the tree, `,` picks the sort
@@ -212,13 +217,14 @@ with `db_path` in the config or the `--db` flag.
 # Show the one-line key hints at the bottom (toggled at runtime with \).
 footer = true
 
+# The first day of the week in the due-date calendar: "monday" (default)
+# or "sunday".
+# week_start = "sunday"
+
 # Where the task database file lives. A leading ~ is expanded.
 # db_path = "~/Dropbox/stask/tasks.db"
 
-# Key overrides. One table per context (tree, query, help, input,
-# status_select, status_manage, filter_select, sort_select); keys are
-# command ids as shown in the ? help, values are a key sequence or a
-# list of key sequences, replacing that command's default keys.
+         status_select, due_select, status_manage, filter_select, sort_select)"
 # Plain characters concatenate ("gg"); special keys are written <tab>
 # <enter> <esc> <backspace> <left> <right> <up> <down> <alt-x> <ctrl-x>;
 # a literal < is <lt>.

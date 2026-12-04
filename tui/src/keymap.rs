@@ -311,6 +311,81 @@ impl Default for Keymap {
                     command::id::STATUS_CLEAR,
                 ),
                 bind(
+                    command::Context::DueSelect,
+                    key::KeySeq::chars("h"),
+                    command::id::DUE_DAY_PREV,
+                ),
+                bind(
+                    command::Context::DueSelect,
+                    key::KeySeq::from(Key::Left),
+                    command::id::DUE_DAY_PREV,
+                ),
+                bind(
+                    command::Context::DueSelect,
+                    key::KeySeq::chars("l"),
+                    command::id::DUE_DAY_NEXT,
+                ),
+                bind(
+                    command::Context::DueSelect,
+                    key::KeySeq::from(Key::Right),
+                    command::id::DUE_DAY_NEXT,
+                ),
+                bind(
+                    command::Context::DueSelect,
+                    key::KeySeq::chars("k"),
+                    command::id::DUE_WEEK_PREV,
+                ),
+                bind(
+                    command::Context::DueSelect,
+                    key::KeySeq::from(Key::Up),
+                    command::id::DUE_WEEK_PREV,
+                ),
+                bind(
+                    command::Context::DueSelect,
+                    key::KeySeq::chars("j"),
+                    command::id::DUE_WEEK_NEXT,
+                ),
+                bind(
+                    command::Context::DueSelect,
+                    key::KeySeq::from(Key::Down),
+                    command::id::DUE_WEEK_NEXT,
+                ),
+                bind(
+                    command::Context::DueSelect,
+                    key::KeySeq::chars("H"),
+                    command::id::DUE_MONTH_PREV,
+                ),
+                bind(
+                    command::Context::DueSelect,
+                    key::KeySeq::chars("L"),
+                    command::id::DUE_MONTH_NEXT,
+                ),
+                bind(
+                    command::Context::DueSelect,
+                    key::KeySeq::chars("."),
+                    command::id::DUE_TODAY,
+                ),
+                bind(
+                    command::Context::DueSelect,
+                    key::KeySeq::chars("-"),
+                    command::id::DUE_CLEAR,
+                ),
+                bind(
+                    command::Context::DueSelect,
+                    key::KeySeq::chars("i"),
+                    command::id::DUE_TYPE,
+                ),
+                bind(
+                    command::Context::DueSelect,
+                    key::KeySeq::from(Key::Enter),
+                    command::id::DUE_CONFIRM,
+                ),
+                bind(
+                    command::Context::DueSelect,
+                    key::KeySeq::from(Key::Esc),
+                    command::id::DUE_CANCEL,
+                ),
+                bind(
                     command::Context::Tree,
                     key::KeySeq::chars("/"),
                     command::id::VIEW_SEARCH,
@@ -841,6 +916,64 @@ mod tests {
                 key::KeySeq::chars("-").as_slice()
             ),
             Lookup::Match(id::STATUS_CLEAR)
+        );
+    }
+
+    // Tests the default keys of the due-date calendar.
+    // Given: the default keymap
+    // When: looking up each calendar key in the DueSelect context
+    // Then: h/l and the side arrows move by a day, k/j and the up/down
+    //       arrows by a week, H/L by a month, "." goes to today, "-" clears,
+    //       "i" switches to typing, Enter confirms and Esc cancels
+    #[test]
+    fn due_calendar_keys() {
+        let keymap = Keymap::default();
+        let at = |seq: key::KeySeq| keymap.lookup(command::Context::DueSelect, seq.as_slice());
+
+        assert_eq!(at(key::KeySeq::chars("h")), Lookup::Match(id::DUE_DAY_PREV));
+        assert_eq!(
+            at(key::KeySeq::from(Key::Left)),
+            Lookup::Match(id::DUE_DAY_PREV)
+        );
+        assert_eq!(at(key::KeySeq::chars("l")), Lookup::Match(id::DUE_DAY_NEXT));
+        assert_eq!(
+            at(key::KeySeq::from(Key::Right)),
+            Lookup::Match(id::DUE_DAY_NEXT)
+        );
+        assert_eq!(
+            at(key::KeySeq::chars("k")),
+            Lookup::Match(id::DUE_WEEK_PREV)
+        );
+        assert_eq!(
+            at(key::KeySeq::from(Key::Up)),
+            Lookup::Match(id::DUE_WEEK_PREV)
+        );
+        assert_eq!(
+            at(key::KeySeq::chars("j")),
+            Lookup::Match(id::DUE_WEEK_NEXT)
+        );
+        assert_eq!(
+            at(key::KeySeq::from(Key::Down)),
+            Lookup::Match(id::DUE_WEEK_NEXT)
+        );
+        assert_eq!(
+            at(key::KeySeq::chars("H")),
+            Lookup::Match(id::DUE_MONTH_PREV)
+        );
+        assert_eq!(
+            at(key::KeySeq::chars("L")),
+            Lookup::Match(id::DUE_MONTH_NEXT)
+        );
+        assert_eq!(at(key::KeySeq::chars(".")), Lookup::Match(id::DUE_TODAY));
+        assert_eq!(at(key::KeySeq::chars("-")), Lookup::Match(id::DUE_CLEAR));
+        assert_eq!(at(key::KeySeq::chars("i")), Lookup::Match(id::DUE_TYPE));
+        assert_eq!(
+            at(key::KeySeq::from(Key::Enter)),
+            Lookup::Match(id::DUE_CONFIRM)
+        );
+        assert_eq!(
+            at(key::KeySeq::from(Key::Esc)),
+            Lookup::Match(id::DUE_CANCEL)
         );
     }
 

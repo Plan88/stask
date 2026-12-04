@@ -23,6 +23,8 @@ pub enum Context {
     SortSelect,
     /// The searchable key-binding list.
     Help,
+    /// The month calendar for picking a due date.
+    DueSelect,
 }
 
 /// Contexts by their user-facing names, in the order the help list shows
@@ -35,6 +37,7 @@ pub const CONTEXT_NAMES: &[(Context, &str)] = &[
     (Context::Help, "help"),
     (Context::Input, "input"),
     (Context::StatusSelect, "status_select"),
+    (Context::DueSelect, "due_select"),
     (Context::StatusManage, "status_manage"),
     (Context::FilterSelect, "filter_select"),
     (Context::SortSelect, "sort_select"),
@@ -87,6 +90,17 @@ pub mod id {
     pub const STATUS_PREV: CommandId = "task.status_prev";
     pub const STATUS_CANCEL: CommandId = "status.cancel";
     pub const STATUS_CLEAR: CommandId = "status.clear";
+    pub const DUE_DAY_PREV: CommandId = "due.day_prev";
+    pub const DUE_DAY_NEXT: CommandId = "due.day_next";
+    pub const DUE_WEEK_PREV: CommandId = "due.week_prev";
+    pub const DUE_WEEK_NEXT: CommandId = "due.week_next";
+    pub const DUE_MONTH_PREV: CommandId = "due.month_prev";
+    pub const DUE_MONTH_NEXT: CommandId = "due.month_next";
+    pub const DUE_TODAY: CommandId = "due.today";
+    pub const DUE_CLEAR: CommandId = "due.clear";
+    pub const DUE_TYPE: CommandId = "due.type";
+    pub const DUE_CONFIRM: CommandId = "due.confirm";
+    pub const DUE_CANCEL: CommandId = "due.cancel";
     pub const STATUS_MANAGE: CommandId = "status.manage";
     pub const MANAGE_ROW_NEXT: CommandId = "statuses.row_next";
     pub const MANAGE_ROW_PREV: CommandId = "statuses.row_prev";
@@ -435,6 +449,72 @@ pub const COMMANDS: &[Command] = &[
         label: "none",
         context: Context::StatusSelect,
         hint_priority: 0,
+    },
+    Command {
+        id: id::DUE_CONFIRM,
+        label: "set",
+        context: Context::DueSelect,
+        hint_priority: 30,
+    },
+    Command {
+        id: id::DUE_DAY_PREV,
+        label: "prev day",
+        context: Context::DueSelect,
+        hint_priority: 0,
+    },
+    Command {
+        id: id::DUE_DAY_NEXT,
+        label: "next day",
+        context: Context::DueSelect,
+        hint_priority: 0,
+    },
+    Command {
+        id: id::DUE_WEEK_PREV,
+        label: "prev week",
+        context: Context::DueSelect,
+        hint_priority: 0,
+    },
+    Command {
+        id: id::DUE_WEEK_NEXT,
+        label: "next week",
+        context: Context::DueSelect,
+        hint_priority: 0,
+    },
+    Command {
+        id: id::DUE_MONTH_PREV,
+        label: "prev month",
+        context: Context::DueSelect,
+        hint_priority: 26,
+    },
+    Command {
+        id: id::DUE_MONTH_NEXT,
+        label: "next month",
+        context: Context::DueSelect,
+        hint_priority: 25,
+    },
+    Command {
+        id: id::DUE_TODAY,
+        label: "today",
+        context: Context::DueSelect,
+        hint_priority: 24,
+    },
+    Command {
+        id: id::DUE_CLEAR,
+        label: "no due",
+        context: Context::DueSelect,
+        hint_priority: 23,
+    },
+    Command {
+        id: id::DUE_TYPE,
+        label: "type a date",
+        context: Context::DueSelect,
+        hint_priority: 22,
+    },
+    Command {
+        id: id::DUE_CANCEL,
+        label: "cancel",
+        context: Context::DueSelect,
+        hint_priority: 21,
     },
     Command {
         id: id::STATUS_MANAGE,

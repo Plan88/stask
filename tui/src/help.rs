@@ -194,6 +194,7 @@ mod tests {
                 "help",
                 "input",
                 "status_select",
+                "due_select",
                 "status_manage",
                 "filter_select",
                 "sort_select",
