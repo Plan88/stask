@@ -63,6 +63,20 @@ pub struct UndoOutcome {
     pub affected_task_ids: Vec<i64>,
 }
 
+/// Everything the UI shows, read in one transaction so that statuses and
+/// tasks always come from the same committed state, even while another
+/// connection is writing. `non_exhaustive` so fields can be added in a
+/// minor release; only the engine builds it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct Snapshot {
+    /// In display order, like [`Db::list_statuses`].
+    pub statuses: Vec<Status>,
+    /// Sibling groups contiguous and in display order, like [`Db::list_all`].
+    pub tasks: Vec<Task>,
+    pub default_status_id: i64,
+}
+
 /// An open undo sub-session (e.g. while a modal editor is showing). It only
 /// scopes the in-memory history bookkeeping; the database never sees it, so
 /// a scope abandoned by a crash cannot affect stored data.
@@ -97,7 +111,11 @@ impl Db {
         // FK enforcement is per-connection opt-in in SQLite; the bundled build
         // happens to default it on, but we must not depend on that.
         conn.execute_batch("PRAGMA foreign_keys = ON")?;
+        conn.busy_timeout(BUSY_TIMEOUT)?;
         migrate(&conn)?;
+        // After migrate, so that refusing a newer schema leaves the file
+        // untouched.
+        enable_wal(&conn)?;
         create_undo_log(&conn)?;
         Ok(Self {
             conn,
@@ -111,14 +129,22 @@ impl Db {
     /// one undo step. A failure inside rolls the transaction back, which
     /// also discards the undolog entries it wrote (the TEMP log is
     /// transactional like any table), so no half-recorded step can exist.
+    ///
+    /// Actions take their timestamps (`now_timestamp`) inside the closure,
+    /// under the write lock, so that `updated_at` follows commit order even
+    /// when a write had to wait for another process.
+    ///
+    /// The action returns its value together with the step's description.
+    /// Building the description inside the transaction means the titles and
+    /// labels it names are the ones the action actually changed, even when
+    /// another connection writes in between.
     fn with_action<T>(
         &self,
-        description: String,
-        action: impl FnOnce(&rusqlite::Transaction<'_>) -> Result<T, Error>,
+        action: impl FnOnce(&rusqlite::Transaction<'_>) -> Result<(T, String), Error>,
     ) -> Result<T, Error> {
         let seq_before = self.max_undolog_seq()?;
-        let tx = self.conn.unchecked_transaction()?;
-        let value = action(&tx)?;
+        let tx = self.begin_write()?;
+        let (value, description) = action(&tx)?;
         tx.commit()?;
         let seq_after = self.max_undolog_seq()?;
         // An action that touched no rows (e.g. a move at the edge of its
@@ -135,6 +161,26 @@ impl Db {
         Ok(value)
     }
 
+    /// Starts a transaction that takes the write lock up front. A deferred
+    /// transaction that has already read gets SQLITE_BUSY at once when it
+    /// tries to write while another connection holds the lock, without
+    /// waiting on the busy timeout; taking the lock first makes every write
+    /// wait instead. `new_unchecked` because the methods take `&self`.
+    fn begin_write(&self) -> Result<rusqlite::Transaction<'_>, Error> {
+        Ok(rusqlite::Transaction::new_unchecked(
+            &self.conn,
+            rusqlite::TransactionBehavior::Immediate,
+        )?)
+    }
+
+    /// Starts a read-only transaction so that a read made of several
+    /// statements sees one committed state; in WAL mode each autocommit
+    /// statement could otherwise see a different one. It writes nothing,
+    /// so dropping it simply ends the read.
+    fn begin_read(&self) -> Result<rusqlite::Transaction<'_>, Error> {
+        Ok(self.conn.unchecked_transaction()?)
+    }
+
     fn max_undolog_seq(&self) -> Result<i64, Error> {
         let seq = self
             .conn
@@ -144,31 +190,13 @@ impl Db {
         Ok(seq)
     }
 
-    /// The task's title, for building action descriptions.
-    fn task_title(&self, id: i64) -> Result<String, Error> {
-        self.conn
-            .query_row("SELECT title FROM tasks WHERE id = ?1", [id], |row| {
-                row.get(0)
-            })
-            .map_err(|e| task_not_found(e, id))
-    }
-
-    /// Fails with TaskNotFound unless the task exists. Needed before
-    /// subtree walks, which would otherwise treat a missing root as a
-    /// childless one.
-    fn ensure_task_exists(&self, id: i64) -> Result<(), Error> {
-        self.conn
-            .query_row("SELECT id FROM tasks WHERE id = ?1", [id], |_| Ok(()))
-            .map_err(|e| task_not_found(e, id))
-    }
-
-    /// The status's label, for building action descriptions.
-    fn status_label(&self, id: i64) -> Result<String, Error> {
-        self.conn
-            .query_row("SELECT label FROM statuses WHERE id = ?1", [id], |row| {
-                row.get(0)
-            })
-            .map_err(|e| status_not_found(e, id))
+    /// A counter that changes whenever another connection commits a change
+    /// to the database file; this connection's own commits leave it alone.
+    /// Polling it tells a long-running UI when to reload.
+    pub fn data_version(&self) -> Result<i64, Error> {
+        Ok(self
+            .conn
+            .query_row("PRAGMA data_version", [], |row| row.get(0))?)
     }
 
     /// Opens an undo sub-session: until the matching end_undo_scope, undo
@@ -271,7 +299,7 @@ impl Db {
     /// log range the replay wrote and the ids of the task rows it touched.
     fn replay_step(&self, step: &UndoStep) -> Result<(i64, i64, Vec<i64>), Error> {
         let seq_before = self.max_undolog_seq()?;
-        let tx = self.conn.unchecked_transaction()?;
+        let tx = self.begin_write()?;
         let mut entries: Vec<(i64, String, String, i64)> = {
             let mut stmt =
                 tx.prepare("SELECT seq, sql, tbl, rid FROM undolog WHERE seq BETWEEN ?1 AND ?2")?;
@@ -309,11 +337,11 @@ impl Db {
         after: Option<i64>,
         status_id: i64,
     ) -> Result<Task, Error> {
-        let now = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
-        self.with_action(format!("create \"{title}\""), |tx| {
+        self.with_action(|tx| {
+            let now = now_timestamp();
             let display_order = insert_position(tx, parent_id, after)?;
             let id = insert_task(tx, parent_id, display_order, title, "", status_id, &now)?;
-            Ok(Task {
+            let task = Task {
                 id,
                 parent_id,
                 display_order,
@@ -323,22 +351,20 @@ impl Db {
                 note: String::new(),
                 created_at: now.clone(),
                 updated_at: now,
-            })
+            };
+            Ok((task, format!("create \"{title}\"")))
         })
     }
 
     pub fn rename_task(&self, id: i64, title: &str) -> Result<(), Error> {
-        let old = self.task_title(id)?;
-        let now = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
-        self.with_action(format!("rename \"{old}\" → \"{title}\""), |tx| {
-            let changed = tx.execute(
+        self.with_action(|tx| {
+            let now = now_timestamp();
+            let old = task_title(tx, id)?;
+            tx.execute(
                 "UPDATE tasks SET title = ?1, updated_at = ?2 WHERE id = ?3",
                 rusqlite::params![title, now, id],
             )?;
-            if changed == 0 {
-                return Err(Error::TaskNotFound(id));
-            }
-            Ok(())
+            Ok(((), format!("rename \"{old}\" → \"{title}\"")))
         })
     }
 
@@ -346,28 +372,24 @@ impl Db {
     /// `statuses` (FK-enforced).
     pub fn set_status(&self, id: i64, status_id: i64) -> Result<(), Error> {
         use rusqlite::OptionalExtension;
-        let title = self.task_title(id)?;
-        // A missing status is reported by the FK check below, not here, so
-        // the label lookup must not fail first.
-        let label: Option<String> = self
-            .conn
-            .query_row(
-                "SELECT label FROM statuses WHERE id = ?1",
-                [status_id],
-                |row| row.get(0),
-            )
-            .optional()?;
-        let label = label.unwrap_or_default();
-        let now = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
-        self.with_action(format!("set status of \"{title}\" to \"{label}\""), |tx| {
-            let changed = tx.execute(
+        self.with_action(|tx| {
+            let now = now_timestamp();
+            let title = task_title(tx, id)?;
+            // A missing status is reported by the FK check below, not here,
+            // so the label lookup must not fail first.
+            let label: Option<String> = tx
+                .query_row(
+                    "SELECT label FROM statuses WHERE id = ?1",
+                    [status_id],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            let label = label.unwrap_or_default();
+            tx.execute(
                 "UPDATE tasks SET status_id = ?1, updated_at = ?2 WHERE id = ?3",
                 rusqlite::params![status_id, now, id],
             )?;
-            if changed == 0 {
-                return Err(Error::TaskNotFound(id));
-            }
-            Ok(())
+            Ok(((), format!("set status of \"{title}\" to \"{label}\"")))
         })
     }
 
@@ -385,56 +407,49 @@ impl Db {
                 return Err(Error::InvalidDate(date.to_string()));
             }
         }
-        let title = self.task_title(id)?;
-        let now = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
-        self.with_action(format!("set due \"{title}\""), |tx| {
-            let changed = tx.execute(
+        self.with_action(|tx| {
+            let now = now_timestamp();
+            let title = task_title(tx, id)?;
+            tx.execute(
                 "UPDATE tasks SET due = ?1, updated_at = ?2 WHERE id = ?3",
                 rusqlite::params![due, now, id],
             )?;
-            if changed == 0 {
-                return Err(Error::TaskNotFound(id));
-            }
-            Ok(())
+            Ok(((), format!("set due \"{title}\"")))
         })
     }
 
     /// Replaces the task's whole note, e.g. after an external-editor session.
     pub fn set_note(&self, id: i64, text: &str) -> Result<(), Error> {
-        let title = self.task_title(id)?;
-        let now = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
-        self.with_action(format!("edit note \"{title}\""), |tx| {
-            let changed = tx.execute(
+        self.with_action(|tx| {
+            let now = now_timestamp();
+            let title = task_title(tx, id)?;
+            tx.execute(
                 "UPDATE tasks SET note = ?1, updated_at = ?2 WHERE id = ?3",
                 rusqlite::params![text, now, id],
             )?;
-            if changed == 0 {
-                return Err(Error::TaskNotFound(id));
-            }
-            Ok(())
+            Ok(((), format!("edit note \"{title}\"")))
+        })
+    }
+
+    /// Reads statuses, tasks and the default status as one consistent
+    /// snapshot.
+    pub fn load_all(&self) -> Result<Snapshot, Error> {
+        let tx = self.begin_read()?;
+        Ok(Snapshot {
+            statuses: query_statuses(&tx)?,
+            tasks: query_all_tasks(&tx)?,
+            default_status_id: query_default_status_id(&tx)?,
         })
     }
 
     pub fn list_statuses(&self) -> Result<Vec<Status>, Error> {
-        let mut stmt = self.conn.prepare(
-            "SELECT id, label, kind, color, key, display_order, is_default
-             FROM statuses ORDER BY display_order",
-        )?;
-        let statuses = stmt
-            .query_map([], status_from_row)?
-            .collect::<Result<Vec<_>, _>>()?;
-        Ok(statuses)
+        query_statuses(&self.conn)
     }
 
     /// Returns the id of the status applied to newly created tasks. The app
     /// keeps exactly one row flagged as default at all times.
     pub fn default_status_id(&self) -> Result<i64, Error> {
-        let id =
-            self.conn
-                .query_row("SELECT id FROM statuses WHERE is_default = 1", [], |row| {
-                    row.get(0)
-                })?;
-        Ok(id)
+        query_default_status_id(&self.conn)
     }
 
     /// Creates a status appended at the end of the display order. New
@@ -446,7 +461,7 @@ impl Db {
         color: &str,
         key: char,
     ) -> Result<Status, Error> {
-        self.with_action(format!("create status \"{label}\""), |tx| {
+        self.with_action(|tx| {
             // MAX + 1 instead of COUNT: deletions leave gaps, so COUNT could
             // collide with an existing order.
             let display_order: i64 = tx.query_row(
@@ -460,7 +475,7 @@ impl Db {
                 rusqlite::params![label, kind.as_str(), color, key.to_string(), display_order],
             )?;
             let id = tx.last_insert_rowid();
-            Ok(Status {
+            let status = Status {
                 id,
                 label: label.to_string(),
                 kind,
@@ -468,63 +483,52 @@ impl Db {
                 key,
                 display_order,
                 is_default: false,
-            })
+            };
+            Ok((status, format!("create status \"{label}\"")))
         })
     }
 
     pub fn update_status_label(&self, id: i64, label: &str) -> Result<(), Error> {
-        let old = self.status_label(id)?;
-        self.update_status_column(
-            id,
-            "label",
-            &label,
-            format!("rename status \"{old}\" → \"{label}\""),
-        )
+        self.update_status_column(id, "label", &label, |old| {
+            format!("rename status \"{old}\" → \"{label}\"")
+        })
     }
 
     pub fn update_status_kind(&self, id: i64, kind: StatusKind) -> Result<(), Error> {
-        let label = self.status_label(id)?;
-        self.update_status_column(
-            id,
-            "kind",
-            &kind.as_str(),
-            format!("update status \"{label}\""),
-        )
+        self.update_status_column(id, "kind", &kind.as_str(), |old| {
+            format!("update status \"{old}\"")
+        })
     }
 
     pub fn update_status_color(&self, id: i64, color: &str) -> Result<(), Error> {
-        let label = self.status_label(id)?;
-        self.update_status_column(id, "color", &color, format!("update status \"{label}\""))
+        self.update_status_column(id, "color", &color, |old| {
+            format!("update status \"{old}\"")
+        })
     }
 
     pub fn update_status_key(&self, id: i64, key: char) -> Result<(), Error> {
-        let label = self.status_label(id)?;
-        self.update_status_column(
-            id,
-            "key",
-            &key.to_string(),
-            format!("update status \"{label}\""),
-        )
+        self.update_status_column(id, "key", &key.to_string(), |old| {
+            format!("update status \"{old}\"")
+        })
     }
 
+    /// `describe` receives the status's label as it was before the update.
     fn update_status_column(
         &self,
         id: i64,
         column: &str,
         value: &dyn rusqlite::ToSql,
-        description: String,
+        describe: impl FnOnce(&str) -> String,
     ) -> Result<(), Error> {
-        self.with_action(description, |tx| {
+        self.with_action(|tx| {
+            let old = status_label(tx, id)?;
             // `column` only ever comes from the fixed set above, never from
             // user input, so interpolating it is safe.
-            let changed = tx.execute(
+            tx.execute(
                 &format!("UPDATE statuses SET {column} = ?1 WHERE id = ?2"),
                 rusqlite::params![value, id],
             )?;
-            if changed == 0 {
-                return Err(Error::StatusNotFound(id));
-            }
-            Ok(())
+            Ok(((), describe(&old)))
         })
     }
 
@@ -541,8 +545,8 @@ impl Db {
     /// or it is the current default. Each refusal carries its reason so the
     /// UI can tell the user what to change first.
     pub fn delete_status(&self, id: i64) -> Result<(), Error> {
-        let label = self.status_label(id)?;
-        self.with_action(format!("delete status \"{label}\""), |tx| {
+        self.with_action(|tx| {
+            let label = status_label(tx, id)?;
             let is_default: bool = tx
                 .query_row(
                     "SELECT is_default FROM statuses WHERE id = ?1",
@@ -566,7 +570,7 @@ impl Db {
                 return Err(Error::CannotDeleteDefaultStatus);
             }
             tx.execute("DELETE FROM statuses WHERE id = ?1", [id])?;
-            Ok(())
+            Ok(((), format!("delete status \"{label}\"")))
         })
     }
 
@@ -574,8 +578,8 @@ impl Db {
     /// end of the list.
     pub fn move_status(&self, id: i64, direction: StatusMove) -> Result<(), Error> {
         use rusqlite::OptionalExtension;
-        let label = self.status_label(id)?;
-        self.with_action(format!("move status \"{label}\""), |tx| {
+        self.with_action(|tx| {
+            let label = status_label(tx, id)?;
             let order: i64 = tx
                 .query_row(
                     "SELECT display_order FROM statuses WHERE id = ?1",
@@ -606,7 +610,7 @@ impl Db {
                     rusqlite::params![order, neighbour_id],
                 )?;
             }
-            Ok(())
+            Ok(((), format!("move status \"{label}\"")))
         })
     }
 
@@ -614,12 +618,12 @@ impl Db {
     /// same transaction that sets the new one, so exactly one default row
     /// survives any outcome.
     pub fn set_default_status(&self, id: i64) -> Result<(), Error> {
-        // Also guards the blanket UPDATE below: run with a nonexistent id,
-        // it would clear every flag.
-        let label = self.status_label(id)?;
-        self.with_action(format!("set default status \"{label}\""), |tx| {
+        self.with_action(|tx| {
+            // Also guards the blanket UPDATE below: run with a nonexistent
+            // id, it would clear every flag.
+            let label = status_label(tx, id)?;
             tx.execute("UPDATE statuses SET is_default = (id = ?1)", [id])?;
-            Ok(())
+            Ok(((), format!("set default status \"{label}\"")))
         })
     }
 
@@ -627,8 +631,8 @@ impl Db {
     /// sibling group; a no-op at either end of the group.
     pub fn move_task(&self, id: i64, direction: TaskMove) -> Result<(), Error> {
         use rusqlite::OptionalExtension;
-        let title = self.task_title(id)?;
-        self.with_action(format!("move \"{title}\""), |tx| {
+        self.with_action(|tx| {
+            let title = task_title(tx, id)?;
             let (parent_id, order): (Option<i64>, i64) = tx
                 .query_row(
                     "SELECT parent_id, display_order FROM tasks WHERE id = ?1",
@@ -663,25 +667,27 @@ impl Db {
                     rusqlite::params![order, neighbour_id],
                 )?;
             }
-            Ok(())
+            Ok(((), format!("move \"{title}\"")))
         })
     }
 
     /// Counts the tasks in the subtree rooted at `id`, the root included.
     pub fn count_subtree(&self, id: i64) -> Result<i64, Error> {
-        self.ensure_task_exists(id)?;
-        Ok(collect_subtree_ids(&self.conn, id)?.len() as i64)
+        let tx = self.begin_read()?;
+        ensure_task_exists(&tx, id)?;
+        Ok(collect_subtree_ids(&tx, id)?.len() as i64)
     }
 
     /// Captures the subtree rooted at `id` as a detached snapshot: titles,
     /// notes and shape, in preorder with siblings in display order. Reads
     /// only, so it records no undo step.
     pub fn snapshot_subtree(&self, id: i64) -> Result<TaskSnapshot, Error> {
-        self.ensure_task_exists(id)?;
-        let ids = collect_subtree_ids(&self.conn, id)?;
-        let mut stmt = self
-            .conn
-            .prepare("SELECT parent_id, title, note FROM tasks WHERE id = ?1")?;
+        // One read transaction: a row moved out of the subtree between
+        // statements would otherwise be captured as an extra root.
+        let tx = self.begin_read()?;
+        ensure_task_exists(&tx, id)?;
+        let ids = collect_subtree_ids(&tx, id)?;
+        let mut stmt = tx.prepare("SELECT parent_id, title, note FROM tasks WHERE id = ?1")?;
         let mut index_of = std::collections::HashMap::with_capacity(ids.len());
         let mut nodes = Vec::with_capacity(ids.len());
         for (index, &task_id) in ids.iter().enumerate() {
@@ -715,11 +721,11 @@ impl Db {
         after: Option<i64>,
         status_id: i64,
     ) -> Result<i64, Error> {
-        if let Some(parent_id) = parent_id {
-            self.ensure_task_exists(parent_id)?;
-        }
-        let now = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
-        self.with_action(format!("paste {}", snapshot.summary()), |tx| {
+        self.with_action(|tx| {
+            let now = now_timestamp();
+            if let Some(parent_id) = parent_id {
+                ensure_task_exists(tx, parent_id)?;
+            }
             let mut ids: Vec<i64> = Vec::with_capacity(snapshot.nodes.len());
             // Copies start a fresh sibling group, so each one simply takes
             // the next order within its parent: 0, 1, 2, ...
@@ -745,7 +751,7 @@ impl Db {
                     &now,
                 )?);
             }
-            Ok(ids)
+            Ok((ids, format!("paste {}", snapshot.summary())))
         })
         // Indexing relies on the snapshot invariant: snapshot_subtree, its
         // only constructor, always records the root as node 0.
@@ -761,9 +767,9 @@ impl Db {
         new_parent: Option<i64>,
         after: Option<i64>,
     ) -> Result<(), Error> {
-        let now = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
-        let title = self.task_title(id)?;
-        self.with_action(format!("move \"{title}\""), |tx| {
+        self.with_action(|tx| {
+            let now = now_timestamp();
+            let title = task_title(tx, id)?;
             let (old_parent, old_order): (Option<i64>, i64) = tx
                 .query_row(
                     "SELECT parent_id, display_order FROM tasks WHERE id = ?1",
@@ -811,7 +817,7 @@ impl Db {
                 "UPDATE tasks SET parent_id = ?1, display_order = ?2, updated_at = ?3 WHERE id = ?4",
                 rusqlite::params![new_parent, new_order, now, id],
             )?;
-            Ok(())
+            Ok(((), format!("move \"{title}\"")))
         })
     }
 
@@ -821,8 +827,8 @@ impl Db {
     /// recording) to SQLite's recursive-trigger settings and their depth
     /// limit.
     pub fn delete_subtree(&self, id: i64) -> Result<i64, Error> {
-        let title = self.task_title(id)?;
-        self.with_action(format!("delete \"{title}\""), |tx| {
+        self.with_action(|tx| {
+            let title = task_title(tx, id)?;
             let ids = collect_subtree_ids(tx, id)?;
             let mut deleted = 0i64;
             // Preorder reversed puts every task before its ancestors, so no
@@ -832,7 +838,7 @@ impl Db {
             for &task_id in ids.iter().rev() {
                 deleted += tx.execute("DELETE FROM tasks WHERE id = ?1", [task_id])? as i64;
             }
-            Ok(deleted)
+            Ok((deleted, format!("delete \"{title}\"")))
         })
     }
 
@@ -850,14 +856,7 @@ impl Db {
     /// Returns every task. Sibling groups are kept contiguous and in display
     /// order so callers can build tree views without further sorting.
     pub fn list_all(&self) -> Result<Vec<Task>, Error> {
-        let mut stmt = self.conn.prepare(
-            "SELECT id, parent_id, display_order, title, status_id, due, note, created_at, updated_at
-             FROM tasks ORDER BY parent_id, display_order",
-        )?;
-        let tasks = stmt
-            .query_map([], task_from_row)?
-            .collect::<Result<Vec<_>, _>>()?;
-        Ok(tasks)
+        query_all_tasks(&self.conn)
     }
 
     /// Runs one search/filter/sort request and returns the matching tasks as
@@ -903,47 +902,104 @@ impl Db {
             Sort::Created => sql.push_str(" ORDER BY t.created_at DESC, t.id"),
             Sort::Title => sql.push_str(" ORDER BY t.title, t.id"),
         }
-        let mut stmt = self.conn.prepare(&sql)?;
+        let tx = self.begin_read()?;
+        let mut stmt = tx.prepare(&sql)?;
         let mut tasks = stmt
             .query_map(rusqlite::params_from_iter(params), task_from_row)?
             .collect::<Result<Vec<_>, _>>()?;
         if query.sort == Sort::TreeOrder {
             // Matches can sit at any depth, so their relative order is the
             // whole tree's depth-first order, not anything SQL can sort by.
-            let position = self.tree_order_positions()?;
+            let position = tree_order_positions(&tx)?;
             tasks.sort_by_key(|task| position.get(&task.id).copied().unwrap_or(usize::MAX));
         }
         Ok(tasks)
     }
+}
 
-    /// Maps every task id to its position in a depth-first walk of the whole
-    /// tree (parents before children, siblings by display order). Walks with
-    /// an explicit stack because tree depth is unbounded.
-    fn tree_order_positions(&self) -> Result<std::collections::HashMap<i64, usize>, Error> {
-        let mut children: std::collections::HashMap<Option<i64>, Vec<i64>> =
-            std::collections::HashMap::new();
-        let mut stmt = self
-            .conn
-            .prepare("SELECT id, parent_id FROM tasks ORDER BY display_order DESC")?;
-        let rows = stmt.query_map([], |row| {
-            Ok((row.get::<_, i64>(0)?, row.get::<_, Option<i64>>(1)?))
-        })?;
-        for row in rows {
-            let (id, parent_id) = row?;
-            children.entry(parent_id).or_default().push(id);
-        }
-        let mut position = std::collections::HashMap::new();
-        // Each group was collected in descending display order, so popping
-        // off the stack yields siblings in ascending display order.
-        let mut stack = children.remove(&None).unwrap_or_default();
-        while let Some(id) = stack.pop() {
-            position.insert(id, position.len());
-            if let Some(group) = children.remove(&Some(id)) {
-                stack.extend(group);
-            }
-        }
-        Ok(position)
+/// Maps every task id to its position in a depth-first walk of the whole
+/// tree (parents before children, siblings by display order). Walks with
+/// an explicit stack because tree depth is unbounded.
+fn tree_order_positions(conn: &Connection) -> Result<std::collections::HashMap<i64, usize>, Error> {
+    let mut children: std::collections::HashMap<Option<i64>, Vec<i64>> =
+        std::collections::HashMap::new();
+    let mut stmt = conn.prepare("SELECT id, parent_id FROM tasks ORDER BY display_order DESC")?;
+    let rows = stmt.query_map([], |row| {
+        Ok((row.get::<_, i64>(0)?, row.get::<_, Option<i64>>(1)?))
+    })?;
+    for row in rows {
+        let (id, parent_id) = row?;
+        children.entry(parent_id).or_default().push(id);
     }
+    let mut position = std::collections::HashMap::new();
+    // Each group was collected in descending display order, so popping
+    // off the stack yields siblings in ascending display order.
+    let mut stack = children.remove(&None).unwrap_or_default();
+    while let Some(id) = stack.pop() {
+        position.insert(id, position.len());
+        if let Some(group) = children.remove(&Some(id)) {
+            stack.extend(group);
+        }
+    }
+    Ok(position)
+}
+
+fn query_statuses(conn: &Connection) -> Result<Vec<Status>, Error> {
+    let mut stmt = conn.prepare(
+        "SELECT id, label, kind, color, key, display_order, is_default
+         FROM statuses ORDER BY display_order",
+    )?;
+    let statuses = stmt
+        .query_map([], status_from_row)?
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(statuses)
+}
+
+fn query_default_status_id(conn: &Connection) -> Result<i64, Error> {
+    Ok(
+        conn.query_row("SELECT id FROM statuses WHERE is_default = 1", [], |row| {
+            row.get(0)
+        })?,
+    )
+}
+
+fn query_all_tasks(conn: &Connection) -> Result<Vec<Task>, Error> {
+    let mut stmt = conn.prepare(
+        "SELECT id, parent_id, display_order, title, status_id, due, note, created_at, updated_at
+         FROM tasks ORDER BY parent_id, display_order",
+    )?;
+    let tasks = stmt
+        .query_map([], task_from_row)?
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(tasks)
+}
+
+/// The current time as stored in `created_at` / `updated_at`.
+fn now_timestamp() -> String {
+    chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
+}
+
+/// The task's title, for building action descriptions.
+fn task_title(conn: &Connection, id: i64) -> Result<String, Error> {
+    conn.query_row("SELECT title FROM tasks WHERE id = ?1", [id], |row| {
+        row.get(0)
+    })
+    .map_err(|e| task_not_found(e, id))
+}
+
+/// Fails with TaskNotFound unless the task exists. Needed before subtree
+/// walks, which would otherwise treat a missing root as a childless one.
+fn ensure_task_exists(conn: &Connection, id: i64) -> Result<(), Error> {
+    conn.query_row("SELECT id FROM tasks WHERE id = ?1", [id], |_| Ok(()))
+        .map_err(|e| task_not_found(e, id))
+}
+
+/// The status's label, for building action descriptions.
+fn status_label(conn: &Connection, id: i64) -> Result<String, Error> {
+    conn.query_row("SELECT label FROM statuses WHERE id = ?1", [id], |row| {
+        row.get(0)
+    })
+    .map_err(|e| status_not_found(e, id))
 }
 
 /// Escapes LIKE wildcards (and the escape character itself) so search text
@@ -959,7 +1015,7 @@ fn escape_like(text: &str) -> String {
 fn status_not_found(err: rusqlite::Error, id: i64) -> Error {
     match err {
         rusqlite::Error::QueryReturnedNoRows => Error::StatusNotFound(id),
-        other => Error::Sqlite(other),
+        other => other.into(),
     }
 }
 
@@ -1050,7 +1106,7 @@ fn is_in_subtree(conn: &Connection, root: i64, candidate: i64) -> Result<bool, E
 fn task_not_found(err: rusqlite::Error, id: i64) -> Error {
     match err {
         rusqlite::Error::QueryReturnedNoRows => Error::TaskNotFound(id),
-        other => Error::Sqlite(other),
+        other => other.into(),
     }
 }
 
@@ -1170,20 +1226,48 @@ fn undo_triggers_sql(table: &str, key: &str, columns: &[&str]) -> String {
     )
 }
 
+/// Switches the database to WAL so that readers (the TUI, an MCP server)
+/// never block on a writer. The mode is stored in the file, so it only has
+/// to succeed once: if another process holds the lock right now, opening
+/// carries on instead of failing. In-memory databases stay in "memory" mode,
+/// and read-only files keep whatever mode they have.
+fn enable_wal(conn: &Connection) -> Result<(), Error> {
+    // Switching writes the file header. A read-only file keeps its current
+    // mode, which is still fine for browsing.
+    if conn.is_readonly(rusqlite::MAIN_DB)? {
+        return Ok(());
+    }
+    match conn.query_row("PRAGMA journal_mode = WAL", [], |row| {
+        row.get::<_, String>(0)
+    }) {
+        Ok(_) => Ok(()),
+        Err(err) => {
+            let err = Error::from(err);
+            if err.is_busy() { Ok(()) } else { Err(err) }
+        }
+    }
+}
+
+/// How long a write waits for another process (the TUI, an MCP server) to
+/// release the lock before failing with a busy error. Set explicitly
+/// because rusqlite documents its own default as subject to change.
+const BUSY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+
 /// Newest `PRAGMA user_version` this code can read and write.
 const SCHEMA_VERSION: i64 = 1;
 
 fn migrate(conn: &Connection) -> Result<(), Error> {
     let version: i64 = conn.query_row("PRAGMA user_version", [], |row| row.get(0))?;
     if version > SCHEMA_VERSION {
-        // Reported as an existing error variant because adding one to the
-        // exhaustive `Error` would be a semver-breaking change in 1.x.
-        return Err(Error::Sqlite(rusqlite::Error::SqliteFailure(
+        // Reported as a sqlite failure because adding an `Error` variant was
+        // a semver-breaking change in 1.x.
+        return Err(rusqlite::Error::SqliteFailure(
             rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_CANTOPEN),
             Some(format!(
                 "database schema version {version} is newer than this stask supports (max {SCHEMA_VERSION})"
             )),
-        )));
+        )
+        .into());
     }
     if version < 1 {
         conn.execute_batch(MIGRATION_V1)?;
@@ -1194,6 +1278,7 @@ fn migrate(conn: &Connection) -> Result<(), Error> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::SqliteError;
 
     fn default_status(db: &Db) -> i64 {
         db.default_status_id().unwrap()
@@ -1301,7 +1386,9 @@ mod tests {
         assert!(
             matches!(
                 result,
-                Err(Error::Sqlite(rusqlite::Error::SqliteFailure(..)))
+                Err(Error::Sqlite(SqliteError(rusqlite::Error::SqliteFailure(
+                    ..
+                ))))
             ),
             "newer schema must be rejected as a SqliteFailure, got: {:?}",
             result.as_ref().map(|_| ())
@@ -1320,6 +1407,378 @@ mod tests {
         assert_eq!(count_rows(&conn, "tasks"), 1);
     }
 
+    // Tests that opening a file database switches it to WAL mode.
+    // Given: a fresh file database path
+    // When: Db::open is called, and the file is then inspected through a
+    //       separate connection
+    // Then: the journal mode stored in the file is "wal"
+    #[test]
+    fn open_switches_file_database_to_wal() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("stask.db");
+        let _db = Db::open(&path).unwrap();
+
+        let conn = Connection::open(&path).unwrap();
+        let mode: String = conn
+            .query_row("PRAGMA journal_mode", [], |row| row.get(0))
+            .unwrap();
+
+        assert_eq!(mode, "wal");
+    }
+
+    // Tests that a write waits for another connection's lock instead of
+    // failing. A deferred transaction that reads before writing would get
+    // SQLITE_BUSY at once, without the busy handler, when it tries to
+    // upgrade; move_task reads the row before it writes, so it exercises
+    // exactly that upgrade.
+    // Given: a file database with root tasks "first" and "second", and a
+    //        second connection holding a write transaction
+    // When: move_task("first", Down) runs on another thread, and while it
+    //       waits the second connection inserts "middle" right after
+    //       "first" and commits
+    // Then: move_task was still waiting when the lock was released, then
+    //       succeeds, and swaps "first" with "middle" — the neighbour in
+    //       the state it waited for, not the one it would have read before
+    #[test]
+    fn write_waits_for_other_connection_instead_of_failing_busy() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("stask.db");
+        let db = Db::open(&path).unwrap();
+        let first = db
+            .create_task(None, "first", None, default_status(&db))
+            .unwrap();
+        db.create_task(None, "second", None, default_status(&db))
+            .unwrap();
+        let other = Connection::open(&path).unwrap();
+        other.execute_batch("BEGIN IMMEDIATE").unwrap();
+
+        let writer = std::thread::spawn(move || {
+            let result = db.move_task(first.id, TaskMove::Down);
+            (db, result)
+        });
+        // Gives the writer time to start and block on the lock; if it has not
+        // started yet, the test merely passes without exercising the wait.
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        let still_waiting = !writer.is_finished();
+        other
+            .execute_batch(
+                "UPDATE tasks SET display_order = 2 WHERE title = 'second';
+                 INSERT INTO tasks (parent_id, display_order, title, status_id, created_at, updated_at)
+                 VALUES (NULL, 1, 'middle', 1, '', '');
+                 COMMIT;",
+            )
+            .unwrap();
+        let (db, result) = writer.join().unwrap();
+
+        assert!(
+            still_waiting,
+            "move_task returned before the lock was released"
+        );
+        result.expect("move_task must wait for the lock, not fail busy");
+        assert_eq!(
+            titles_of(&db.list_children(None).unwrap()),
+            ["middle", "first", "second"]
+        );
+    }
+
+    // Tests the undo description of every action not covered by a
+    // dedicated test, so moving the description reads around cannot change
+    // the messages the TUI shows.
+    // Given: an in-memory database with the seeded statuses, two root
+    //        tasks "a" and "b", and a freshly created status "New"
+    // When: each action is performed and immediately undone
+    // Then: each undo outcome carries the expected description
+    #[test]
+    fn undo_descriptions_name_the_action_and_its_target() {
+        let db = Db::open_in_memory().unwrap();
+        let a = db
+            .create_task(None, "a", None, default_status(&db))
+            .unwrap();
+        db.create_task(None, "b", None, default_status(&db))
+            .unwrap();
+        let done = db
+            .list_statuses()
+            .unwrap()
+            .into_iter()
+            .find(|s| s.label == "Done")
+            .unwrap();
+        let undo_description = || db.undo().unwrap().expect("action was recorded").description;
+
+        db.set_status(a.id, done.id).unwrap();
+        assert_eq!(undo_description(), "set status of \"a\" to \"Done\"");
+        db.move_task(a.id, TaskMove::Down).unwrap();
+        assert_eq!(undo_description(), "move \"a\"");
+        db.reparent(a.id, None, None).unwrap();
+        assert_eq!(undo_description(), "move \"a\"");
+        db.update_status_kind(done.id, StatusKind::Open).unwrap();
+        assert_eq!(undo_description(), "update status \"Done\"");
+        db.update_status_color(done.id, "red").unwrap();
+        assert_eq!(undo_description(), "update status \"Done\"");
+        db.update_status_key(done.id, 'z').unwrap();
+        assert_eq!(undo_description(), "update status \"Done\"");
+        db.move_status(done.id, StatusMove::Up).unwrap();
+        assert_eq!(undo_description(), "move status \"Done\"");
+        db.set_default_status(done.id).unwrap();
+        assert_eq!(undo_description(), "set default status \"Done\"");
+        let new = db
+            .create_status("New", StatusKind::Open, "blue", 'n')
+            .unwrap();
+        db.delete_status(new.id).unwrap();
+        assert_eq!(undo_description(), "delete status \"New\"");
+        assert_eq!(undo_description(), "create status \"New\"");
+    }
+
+    // Tests that data_version reports changes made by other connections only.
+    // Given: two Db handles opened on the same file database
+    // When: the first handle writes, and then the second handle writes
+    // Then: the first handle's data_version is unchanged by its own write
+    //       and changes after the second handle's write
+    #[test]
+    fn data_version_changes_only_on_other_connections_commits() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("stask.db");
+        let db = Db::open(&path).unwrap();
+        let other = Db::open(&path).unwrap();
+        let initial = db.data_version().unwrap();
+
+        db.create_task(None, "own", None, default_status(&db))
+            .unwrap();
+        let after_own_write = db.data_version().unwrap();
+        other
+            .create_task(None, "other", None, default_status(&other))
+            .unwrap();
+        let after_other_write = db.data_version().unwrap();
+
+        assert_eq!(after_own_write, initial);
+        assert_ne!(after_other_write, after_own_write);
+    }
+
+    // Tests that load_all returns the same data as the individual queries.
+    // Given: an in-memory database with the seeded statuses, a non-default
+    //        default status, and a parent task with one child
+    // When: load_all is called
+    // Then: its statuses, tasks and default status id equal what
+    //       list_statuses, list_all and default_status_id return
+    #[test]
+    fn load_all_matches_the_individual_queries() {
+        let db = Db::open_in_memory().unwrap();
+        db.set_default_status(non_default_status(&db)).unwrap();
+        let parent = db
+            .create_task(None, "parent", None, default_status(&db))
+            .unwrap();
+        db.create_task(Some(parent.id), "child", None, default_status(&db))
+            .unwrap();
+
+        let snapshot = db.load_all().unwrap();
+
+        assert_eq!(snapshot.statuses, db.list_statuses().unwrap());
+        assert_eq!(snapshot.tasks, db.list_all().unwrap());
+        assert_eq!(snapshot.default_status_id, db.default_status_id().unwrap());
+    }
+
+    // Tests that a read-only database file that is not in WAL mode still
+    // opens. Switching to WAL has to write the file header, which a
+    // read-only file refuses; stask 1.x opened such files for browsing.
+    // Given: a v1 database in rollback-journal mode, made read-only
+    // When: Db::open is called on it and its tasks are listed
+    // Then: both succeed and the file stays in "delete" journal mode
+    #[test]
+    fn open_read_only_rollback_journal_database_succeeds() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("stask.db");
+        Connection::open(&path)
+            .unwrap()
+            .execute_batch(MIGRATION_V1)
+            .unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o444)).unwrap();
+
+        let result = Db::open(&path).and_then(|db| db.list_all());
+
+        let conn = Connection::open(&path).unwrap();
+        let mode: String = conn
+            .query_row("PRAGMA journal_mode", [], |row| row.get(0))
+            .unwrap();
+        assert!(result.is_ok(), "read-only open failed: {result:?}");
+        assert_eq!(mode, "delete");
+    }
+
+    // Tests that failing to switch to WAL because of a lock does not fail
+    // the open: the mode is stored in the file, so a later open retries.
+    // Given: a v1 database in rollback-journal mode, another connection
+    //        holding a write transaction on it, and a connection with a
+    //        zero busy timeout
+    // When: enable_wal runs on that connection
+    // Then: it returns Ok and the file stays in "delete" mode
+    #[test]
+    fn enable_wal_tolerates_a_locked_database() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("stask.db");
+        Connection::open(&path)
+            .unwrap()
+            .execute_batch(MIGRATION_V1)
+            .unwrap();
+        let other = Connection::open(&path).unwrap();
+        other.execute_batch("BEGIN IMMEDIATE").unwrap();
+        let conn = Connection::open(&path).unwrap();
+        conn.busy_timeout(std::time::Duration::ZERO).unwrap();
+
+        let result = enable_wal(&conn);
+
+        other.execute_batch("COMMIT").unwrap();
+        let mode: String = conn
+            .query_row("PRAGMA journal_mode", [], |row| row.get(0))
+            .unwrap();
+        assert!(result.is_ok(), "busy must be tolerated: {result:?}");
+        assert_eq!(mode, "delete");
+    }
+
+    // Tests that writes wait a fixed time for another process's lock instead
+    // of relying on rusqlite's default, which it may change.
+    // Given: a freshly opened in-memory database
+    // When: its busy timeout is read back
+    // Then: it is 5000 milliseconds
+    #[test]
+    fn open_sets_a_five_second_busy_timeout() {
+        let db = Db::open_in_memory().unwrap();
+
+        let timeout: i64 = db
+            .conn
+            .query_row("PRAGMA busy_timeout", [], |row| row.get(0))
+            .unwrap();
+
+        assert_eq!(timeout, 5000);
+    }
+
+    // Tests that a write blocked by another connection's lock reports busy.
+    // Given: a file database, a second connection holding a write
+    //        transaction on it, and the Db's busy timeout set to zero
+    // When: the Db tries to rename a task
+    // Then: it fails with an error whose is_busy() is true
+    #[test]
+    fn write_blocked_by_other_connection_is_busy() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("stask.db");
+        let db = Db::open(&path).unwrap();
+        let task = db
+            .create_task(None, "t", None, default_status(&db))
+            .unwrap();
+        let other = Connection::open(&path).unwrap();
+        other.execute_batch("BEGIN IMMEDIATE").unwrap();
+        db.conn.busy_timeout(std::time::Duration::ZERO).unwrap();
+
+        let err = db.rename_task(task.id, "renamed").unwrap_err();
+
+        assert!(err.is_busy(), "expected a busy error, got {err:?}");
+    }
+
+    // Tests that a sqlite failure other than a lock is not reported as busy.
+    // Given: an in-memory database without status 999
+    // When: create_task is called with status 999, which violates the
+    //       foreign key inside sqlite
+    // Then: the error is a sqlite error and is_busy() is false
+    #[test]
+    fn sqlite_failure_other_than_busy_is_not_busy() {
+        let db = Db::open_in_memory().unwrap();
+
+        let err = db.create_task(None, "t", None, 999).unwrap_err();
+
+        assert!(matches!(err, Error::Sqlite(_)), "got {err:?}");
+        assert!(!err.is_busy());
+    }
+
+    // Tests that a write that failed busy changed nothing and can be retried.
+    // Given: a file database with task "t", another connection holding a
+    //        write transaction, and the Db's busy timeout set to zero
+    // When: rename_task fails busy, the other connection commits, and the
+    //       rename is retried
+    // Then: the failed attempt left the title and the undo history alone,
+    //       the retry succeeds, and one undo reverts it back to "t"
+    #[test]
+    fn busy_write_changes_nothing_and_can_be_retried() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("stask.db");
+        let db = Db::open(&path).unwrap();
+        let task = db
+            .create_task(None, "t", None, default_status(&db))
+            .unwrap();
+        let other = Connection::open(&path).unwrap();
+        other.execute_batch("BEGIN IMMEDIATE").unwrap();
+        db.conn.busy_timeout(std::time::Duration::ZERO).unwrap();
+
+        let failed = db.rename_task(task.id, "renamed");
+        other.execute_batch("COMMIT").unwrap();
+        let title_after_failure = db.list_all().unwrap()[0].title.clone();
+        let retried = db.rename_task(task.id, "renamed");
+        let undone = db.undo().unwrap().expect("the retry was recorded");
+
+        assert!(failed.unwrap_err().is_busy());
+        assert_eq!(title_after_failure, "t");
+        retried.unwrap();
+        assert_eq!(undone.description, "rename \"t\" → \"renamed\"");
+        assert_eq!(db.list_all().unwrap()[0].title, "t");
+        assert_eq!(
+            db.undo().unwrap().map(|o| o.description),
+            Some("create \"t\"".to_string()),
+            "the failed attempt must not have added a step"
+        );
+    }
+
+    // Tests that an undo that fails busy keeps the step for a later retry.
+    // Given: a file database where "t" was renamed to "renamed", another
+    //        connection holding a write transaction, and the Db's busy
+    //        timeout set to zero
+    // When: undo fails busy, the other connection commits, and undo is
+    //       called again
+    // Then: the second undo reverts the rename, so no history was lost
+    #[test]
+    fn busy_undo_keeps_the_step() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("stask.db");
+        let db = Db::open(&path).unwrap();
+        let task = db
+            .create_task(None, "t", None, default_status(&db))
+            .unwrap();
+        db.rename_task(task.id, "renamed").unwrap();
+        let other = Connection::open(&path).unwrap();
+        other.execute_batch("BEGIN IMMEDIATE").unwrap();
+        db.conn.busy_timeout(std::time::Duration::ZERO).unwrap();
+
+        let failed = db.undo();
+        other.execute_batch("COMMIT").unwrap();
+        let retried = db.undo().unwrap().expect("the step must still be there");
+
+        assert!(failed.unwrap_err().is_busy());
+        assert_eq!(retried.description, "rename \"t\" → \"renamed\"");
+        assert_eq!(db.list_all().unwrap()[0].title, "t");
+    }
+
+    // Tests that load_all does not keep its read snapshot open afterwards.
+    // A leaked read transaction would pin this connection to old data and
+    // the TUI would never see other processes' changes.
+    // Given: two Db handles on the same file database, the first having
+    //        already called load_all
+    // When: the second handle creates a task, and the first calls load_all
+    //       again and then writes
+    // Then: the new task is in the second snapshot and the write succeeds
+    #[test]
+    fn load_all_sees_other_connections_later_commits() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("stask.db");
+        let db = Db::open(&path).unwrap();
+        let other = Db::open(&path).unwrap();
+        db.load_all().unwrap();
+
+        let created = other
+            .create_task(None, "from other", None, default_status(&other))
+            .unwrap();
+        let snapshot = db.load_all().unwrap();
+        let write = db.rename_task(created.id, "renamed");
+
+        assert!(snapshot.tasks.iter().any(|t| t.id == created.id));
+        write.unwrap();
+    }
+
     // Tests that the rejection explains which schema version was found.
     // Given: a file database holding the full v1 schema but stamped
     //        user_version = 2, so nothing but the version can make open fail
@@ -1335,7 +1794,7 @@ mod tests {
         let result = Db::open(&path);
 
         match result {
-            Err(Error::Sqlite(rusqlite::Error::SqliteFailure(code, Some(msg)))) => {
+            Err(Error::Sqlite(SqliteError(rusqlite::Error::SqliteFailure(code, Some(msg))))) => {
                 assert_eq!(code.extended_code, rusqlite::ffi::SQLITE_CANTOPEN);
                 assert!(
                     msg.contains("version 2"),

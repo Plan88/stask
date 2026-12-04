@@ -3,15 +3,36 @@ mod query;
 mod status;
 mod task;
 
-pub use db::{Db, UndoOutcome};
+pub use db::{Db, Snapshot, UndoOutcome};
 pub use query::{Filter, Query, Sort};
 pub use status::{Status, StatusKind, StatusMove};
 pub use task::{Task, TaskMove, TaskSnapshot};
 
+/// A failure reported by SQLite. Opaque so that the rusqlite version stays
+/// out of the public API: updating rusqlite must not force a major release.
+/// The original error is still reachable through [`std::error::Error::source`].
+#[derive(Debug)]
+pub struct SqliteError(rusqlite::Error);
+
+impl std::fmt::Display for SqliteError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("sqlite error")
+    }
+}
+
+impl std::error::Error for SqliteError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(&self.0)
+    }
+}
+
+/// `non_exhaustive` so that new failure kinds can be added in a minor
+/// release; callers must keep a catch-all arm.
 #[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
 pub enum Error {
-    #[error("sqlite error")]
-    Sqlite(#[from] rusqlite::Error),
+    #[error(transparent)]
+    Sqlite(SqliteError),
     /// The referenced task does not exist. Surfaced instead of silently
     /// updating zero rows so callers holding a stale id notice the bug.
     #[error("task {0} not found")]
@@ -51,4 +72,74 @@ pub enum Error {
     /// UndoScopeAlreadyActive.
     #[error("no undo scope is active")]
     UndoScopeNotActive,
+}
+
+impl Error {
+    /// Whether the database was locked by another connection for longer than
+    /// the busy timeout. The operation changed nothing and can be retried.
+    pub fn is_busy(&self) -> bool {
+        matches!(
+            self,
+            Self::Sqlite(SqliteError(rusqlite::Error::SqliteFailure(failure, _)))
+                if failure.code == rusqlite::ErrorCode::DatabaseBusy
+        )
+    }
+}
+
+// Lets the engine use `?` on rusqlite results. Hidden because it names a
+// rusqlite type: it is not part of the supported API, so updating rusqlite
+// stays a non-breaking change.
+#[doc(hidden)]
+impl From<rusqlite::Error> for Error {
+    fn from(err: rusqlite::Error) -> Self {
+        Self::Sqlite(SqliteError(err))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::error::Error as _;
+
+    // Tests which sqlite result codes count as busy. Every SQLITE_BUSY
+    // variant means "another connection holds the lock, retry later";
+    // SQLITE_LOCKED is a conflict within one connection and is not.
+    // Given: sqlite failures built from extended result codes
+    // When: is_busy() is asked for each
+    // Then: BUSY, BUSY_SNAPSHOT, BUSY_RECOVERY and BUSY_TIMEOUT are busy;
+    //       LOCKED and READONLY are not
+    #[test]
+    fn is_busy_covers_every_busy_result_code() {
+        use rusqlite::ffi;
+        let failure =
+            |code| -> Error { rusqlite::Error::SqliteFailure(ffi::Error::new(code), None).into() };
+
+        for code in [
+            ffi::SQLITE_BUSY,
+            ffi::SQLITE_BUSY_SNAPSHOT,
+            ffi::SQLITE_BUSY_RECOVERY,
+            ffi::SQLITE_BUSY_TIMEOUT,
+        ] {
+            assert!(failure(code).is_busy(), "code {code} must be busy");
+        }
+        for code in [ffi::SQLITE_LOCKED, ffi::SQLITE_READONLY] {
+            assert!(!failure(code).is_busy(), "code {code} must not be busy");
+        }
+    }
+
+    // Tests that the opaque SqliteError still exposes the rusqlite error it wraps.
+    // Given: a SqliteError wrapping rusqlite's QueryReturnedNoRows
+    // When: its source is downcast to rusqlite::Error
+    // Then: the downcast succeeds and yields the very same error
+    #[test]
+    fn sqlite_error_source_is_the_wrapped_rusqlite_error() {
+        let err = SqliteError(rusqlite::Error::QueryReturnedNoRows);
+
+        let source = err.source().expect("SqliteError must expose its source");
+
+        assert!(matches!(
+            source.downcast_ref::<rusqlite::Error>(),
+            Some(rusqlite::Error::QueryReturnedNoRows)
+        ));
+    }
 }
