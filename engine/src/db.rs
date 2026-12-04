@@ -163,6 +163,15 @@ impl Db {
         Ok(seq)
     }
 
+    /// A counter that changes whenever another connection commits a change
+    /// to the database file; this connection's own commits leave it alone.
+    /// Polling it tells a long-running UI when to reload.
+    pub fn data_version(&self) -> Result<i64, Error> {
+        Ok(self
+            .conn
+            .query_row("PRAGMA data_version", [], |row| row.get(0))?)
+    }
+
     /// Opens an undo sub-session: until the matching end_undo_scope, undo
     /// and redo only reach steps recorded inside the scope. Scopes do not
     /// nest.
@@ -1437,6 +1446,31 @@ mod tests {
         db.delete_status(new.id).unwrap();
         assert_eq!(undo_description(), "delete status \"New\"");
         assert_eq!(undo_description(), "create status \"New\"");
+    }
+
+    // Tests that data_version reports changes made by other connections only.
+    // Given: two Db handles opened on the same file database
+    // When: the first handle writes, and then the second handle writes
+    // Then: the first handle's data_version is unchanged by its own write
+    //       and changes after the second handle's write
+    #[test]
+    fn data_version_changes_only_on_other_connections_commits() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("stask.db");
+        let db = Db::open(&path).unwrap();
+        let other = Db::open(&path).unwrap();
+        let initial = db.data_version().unwrap();
+
+        db.create_task(None, "own", None, default_status(&db))
+            .unwrap();
+        let after_own_write = db.data_version().unwrap();
+        other
+            .create_task(None, "other", None, default_status(&other))
+            .unwrap();
+        let after_other_write = db.data_version().unwrap();
+
+        assert_eq!(after_own_write, initial);
+        assert_ne!(after_other_write, after_own_write);
     }
 
     // Tests that a write blocked by another connection's lock reports busy.
