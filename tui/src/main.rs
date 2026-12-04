@@ -195,6 +195,9 @@ struct App {
     /// Status applied to newly created tasks.
     default_status_id: i64,
     tasks: Vec<Task>,
+    /// Openness and progress derived from `tasks` and `statuses`; kept in
+    /// step with both so rows render from the same facts the filter uses.
+    rollup: engine::Rollup,
     expanded: HashSet<i64>,
     rows: Vec<tree::Row>,
     /// Index into `rows`, i.e. cursor position among visible lines.
@@ -234,6 +237,7 @@ struct App {
 impl App {
     fn new(tasks: Vec<Task>, statuses: Vec<Status>, default_status_id: i64) -> Self {
         let mut app = Self {
+            rollup: engine::Rollup::compute(&tasks, &statuses),
             statuses,
             default_status_id,
             tasks,
@@ -301,6 +305,7 @@ impl App {
         {
             self.zoom_root = None;
         }
+        self.rollup = engine::Rollup::compute(&self.tasks, &self.statuses);
         let visible =
             tree::filter_visible_ids(&self.tasks, &self.statuses, self.filter, &Self::today());
         self.rows = tree::build_visible_rows(
@@ -1130,6 +1135,7 @@ impl App {
     fn reload_statuses(&mut self, db: &Db) -> Result<(), engine::Error> {
         self.statuses = db.list_statuses()?;
         self.default_status_id = db.default_status_id()?;
+        self.rollup = engine::Rollup::compute(&self.tasks, &self.statuses);
         Ok(())
     }
 
@@ -1463,6 +1469,7 @@ fn draw(frame: &mut ratatui::Frame, app: &mut App) {
             tree::row_prefix(row.depth, row.has_children, is_expanded),
             task,
             &app.statuses,
+            &app.rollup,
             &today,
         )
     }))

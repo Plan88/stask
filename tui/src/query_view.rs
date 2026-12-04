@@ -175,7 +175,8 @@ pub fn result_item(
     // The tree row already renders title/status/due correctly; reusing it
     // keeps the two views from drifting apart. Its spans borrow from the
     // task, so they are copied into owned spans here.
-    let tree_line = crate::render::task_line(String::new(), task, statuses, today);
+    let rollup = engine::Rollup::compute(all_tasks, statuses);
+    let tree_line = crate::render::task_line(String::new(), task, statuses, &rollup, today);
     let mut spans: Vec<Span<'static>> = tree_line
         .spans
         .into_iter()
