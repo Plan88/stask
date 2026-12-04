@@ -5293,6 +5293,28 @@ mod tests {
             .collect()
     }
 
+    // Tests drawing the due-date calendar, on a normal and a tiny screen.
+    // Given: a task due 2026-12-24 with the calendar open
+    // When: frames are rendered at 60x20 and at 10x4
+    // Then: the normal frame shows the month title and weekday line inside
+    //       the popup; the tiny one renders without panicking
+    #[test]
+    fn calendar_popup_is_drawn_and_survives_a_tiny_screen() {
+        let db = Db::open_in_memory("test").unwrap();
+        let target = db
+            .create_task(tail(None), "t", Some(default_status(&db)))
+            .unwrap();
+        db.set_due(target.id, Some("2026-12-24")).unwrap();
+        let mut app = app_for(&db, db.list_all().unwrap());
+        app.handle_key(&db, key::Key::Char('t')).unwrap();
+
+        let screen = rendered_rows(&mut app, 60, 20).join("\n");
+        rendered_rows(&mut app, 10, 4);
+
+        assert!(screen.contains("December 2026"), "{screen}");
+        assert!(screen.contains("Mo Tu We Th Fr Sa Su"), "{screen}");
+    }
+
     // Tests that a modal view is drawn as a popup over the task tree.
     // Given: two root tasks and the help view open, on a 60x20 terminal
     // When: a frame is rendered
