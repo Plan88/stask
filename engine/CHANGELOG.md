@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [2.1.0](https://github.com/Plan88/stask/compare/stask-engine-v2.0.0...stask-engine-v2.1.0) - 2026-12-04
+
+### Added
+
+- add --help and --version
+
 ## [2.0.0](https://github.com/Plan88/stask/compare/stask-engine-v1.3.1...stask-engine-v2.0.0) - 2026-12-04
 
 ### Added
