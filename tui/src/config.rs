@@ -10,6 +10,7 @@ use std::path::{Path, PathBuf};
 use serde::Deserialize;
 use thiserror::Error;
 
+use crate::calendar::WeekStart;
 use crate::command;
 use crate::key::KeySeq;
 use crate::keymap::Keymap;
@@ -21,6 +22,11 @@ pub const DEFAULT_CONFIG: &str = r#"# stask configuration.
 # Show the one-line key hints at the bottom (toggled at runtime with \).
 footer = true
 
+# The first day of the week in the due-date calendar: "monday" or
+# "sunday". Default: "monday".
+#
+# week_start = "sunday"
+
 # Where the task database file lives. A leading ~ is expanded to your home
 # directory; environment variables are not expanded. The --db flag overrides
 # this. Default: $XDG_DATA_HOME/stask/tasks.db, or, when $XDG_DATA_HOME is
@@ -29,9 +35,9 @@ footer = true
 # db_path = "~/Dropbox/stask/tasks.db"
 
 # Key overrides. One table per context (tree, query, help, input,
-# status_select, status_manage, filter_select, sort_select); keys are
-# command ids as shown in the ? help, values are a key sequence or a
-# list of key sequences, replacing that command's default keys.
+# status_select, due_select, status_manage, filter_select, sort_select);
+# keys are command ids as shown in the ? help, values are a key sequence
+# or a list of key sequences, replacing that command's default keys.
 # Plain characters concatenate ("gg"); special keys are written <tab>
 # <enter> <esc> <backspace> <left> <right> <up> <down> <alt-x> <ctrl-x>;
 # a literal < is <lt>.
@@ -70,7 +76,7 @@ pub enum Error {
     Parse(#[from] toml::de::Error),
     #[error(
         "unknown keymap context `{0}` (valid: tree, query, help, input, \
-         status_select, status_manage, filter_select, sort_select)"
+         status_select, due_select, status_manage, filter_select, sort_select)"
     )]
     UnknownContext(String),
     #[error("no command `{id}` in context `{context}` (see the ? help for ids)")]
@@ -113,6 +119,8 @@ pub struct Config {
     /// is still unexpanded here). `None` means the XDG default.
     pub db_path: Option<String>,
     pub keymap: Keymap,
+    /// Which weekday the due-date calendar's rows start on.
+    pub week_start: WeekStart,
 }
 
 #[derive(Deserialize)]
@@ -122,6 +130,8 @@ struct ConfigFile {
     footer: bool,
     #[serde(default)]
     db_path: Option<String>,
+    #[serde(default)]
+    week_start: WeekStart,
     #[serde(default)]
     keymap: BTreeMap<String, BTreeMap<String, KeySpecs>>,
 }
@@ -195,6 +205,7 @@ pub fn parse(text: &str) -> Result<Config, Error> {
     }
     Ok(Config {
         footer: file.footer,
+        week_start: file.week_start,
         db_path: file.db_path,
         keymap,
     })
@@ -345,6 +356,24 @@ mod tests {
                 .lookup(Context::Tree, KeySeq::chars("D").as_slice()),
             Lookup::Match(id::TASK_DELETE)
         );
+    }
+
+    // Tests the calendar's week start setting.
+    // Given: configs with week_start = "sunday", none, and "tuesday"
+    // When: they are parsed
+    // Then: the first starts weeks on Sunday, the second on Monday (the
+    //       default), and the third is rejected
+    #[test]
+    fn week_start_is_monday_unless_set_to_sunday() {
+        assert_eq!(
+            parse("week_start = \"sunday\"\n").unwrap().week_start,
+            WeekStart::Sunday
+        );
+        assert_eq!(parse("").unwrap().week_start, WeekStart::Monday);
+        assert!(matches!(
+            parse("week_start = \"tuesday\"\n").unwrap_err(),
+            Error::Parse(_)
+        ));
     }
 
     // Tests the footer flag.

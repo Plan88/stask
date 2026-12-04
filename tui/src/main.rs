@@ -1,3 +1,4 @@
+mod calendar;
 mod cli;
 mod color;
 mod command;
@@ -180,6 +181,11 @@ enum Mode {
     StatusSelect {
         task_id: i64,
     },
+    /// Picking `task_id`'s due date on a month calendar.
+    DueSelect {
+        task_id: i64,
+        state: calendar::CalendarState,
+    },
     StatusManage(status_manage::ManageState),
     /// Waiting for the user to confirm deleting `task_id`'s subtree of
     /// `count` tasks. `y` deletes, any other key cancels.
@@ -202,6 +208,8 @@ struct App {
     /// Status applied to newly created tasks.
     default_status_id: i64,
     tasks: Vec<Task>,
+    /// Which weekday the due-date calendar's rows start on (from config).
+    week_start: calendar::WeekStart,
     /// Openness and progress derived from `tasks` and `statuses`; kept in
     /// step with both so rows render from the same facts the filter uses.
     rollup: engine::Rollup,
@@ -244,6 +252,7 @@ struct App {
 impl App {
     fn new(tasks: Vec<Task>, statuses: Vec<Status>, default_status_id: i64) -> Self {
         let mut app = Self {
+            week_start: calendar::WeekStart::default(),
             rollup: engine::Rollup::compute(&tasks, &statuses),
             statuses,
             default_status_id,
@@ -273,11 +282,16 @@ impl App {
         chrono::Local::now().format("%Y-%m-%d").to_string()
     }
 
+    fn today_date() -> chrono::NaiveDate {
+        chrono::Local::now().date_naive()
+    }
+
     fn context(&self) -> command::Context {
         match self.mode {
             Mode::Tree => command::Context::Tree,
             Mode::Input { .. } => command::Context::Input,
             Mode::StatusSelect { .. } => command::Context::StatusSelect,
+            Mode::DueSelect { .. } => command::Context::DueSelect,
             // While a cell edit or the new-status label is being typed, the
             // active keys are the text-input ones, so show those hints.
             Mode::StatusManage(ref state) => match state.editing {
@@ -352,6 +366,7 @@ impl App {
                 ..
             }
             | Mode::StatusSelect { task_id: id }
+            | Mode::DueSelect { task_id: id, .. }
             | Mode::ConfirmDelete { task_id: id, .. } => Some(*id),
             _ => None,
         };
@@ -524,6 +539,14 @@ impl App {
                     self.status_line = Some(format!("deleted {count} task(s) (u to undo)"));
                 }
             }
+            Mode::DueSelect { task_id, state } => {
+                if let Some(command) =
+                    self.dispatcher
+                        .key(&self.keymap, command::Context::DueSelect, key)
+                {
+                    self.run_due_command(db, task_id, state, command)?;
+                }
+            }
             Mode::FilterSelect => match key {
                 key::Key::Esc => self.mode = Mode::Tree,
                 key::Key::Char(c) => {
@@ -591,6 +614,72 @@ impl App {
                     self.reload(db)?;
                     self.select_task(task_id);
                 }
+            }
+        }
+        Ok(())
+    }
+
+    /// Runs one calendar command for `task_id`'s due date. Moving keeps
+    /// the calendar open; setting, clearing and cancelling close it, and
+    /// typing switches to the text input prefilled with the cursor date.
+    fn run_due_command(
+        &mut self,
+        db: &Db,
+        task_id: i64,
+        mut state: calendar::CalendarState,
+        command: command::CommandId,
+    ) -> Result<(), engine::Error> {
+        let due = match command {
+            id::DUE_DAY_PREV => {
+                state.move_days(-1);
+                None
+            }
+            id::DUE_DAY_NEXT => {
+                state.move_days(1);
+                None
+            }
+            id::DUE_WEEK_PREV => {
+                state.move_days(-7);
+                None
+            }
+            id::DUE_WEEK_NEXT => {
+                state.move_days(7);
+                None
+            }
+            id::DUE_MONTH_PREV => {
+                state.move_months(-1);
+                None
+            }
+            id::DUE_MONTH_NEXT => {
+                state.move_months(1);
+                None
+            }
+            id::DUE_TODAY => {
+                state.cursor = Self::today_date();
+                None
+            }
+            id::DUE_CONFIRM => Some(Some(state.cursor.format("%Y-%m-%d").to_string())),
+            id::DUE_CLEAR => Some(None),
+            id::DUE_TYPE => {
+                self.mode = Mode::Input {
+                    editor: input::Editor::with_text(&state.cursor.format("%Y-%m-%d").to_string()),
+                    action: InputAction::SetDue(task_id),
+                };
+                return Ok(());
+            }
+            id::DUE_CANCEL => {
+                self.mode = Mode::Tree;
+                return Ok(());
+            }
+            _ => None,
+        };
+        match due {
+            None => self.mode = Mode::DueSelect { task_id, state },
+            Some(due) => {
+                db.set_due(task_id, due.as_deref())?;
+                self.mode = Mode::Tree;
+                self.reload(db)?;
+                self.select_task(task_id);
             }
         }
         Ok(())
@@ -1389,9 +1478,14 @@ impl App {
             id::SET_DUE => {
                 if let Some(row) = self.rows.get(self.selected) {
                     let task = &self.tasks[row.task_index];
-                    self.mode = Mode::Input {
-                        editor: input::Editor::with_text(task.due.as_deref().unwrap_or("")),
-                        action: InputAction::SetDue(task.id),
+                    let cursor = task
+                        .due
+                        .as_deref()
+                        .and_then(|due| chrono::NaiveDate::parse_from_str(due, "%Y-%m-%d").ok())
+                        .unwrap_or_else(Self::today_date);
+                    self.mode = Mode::DueSelect {
+                        task_id: task.id,
+                        state: calendar::CalendarState::new(cursor),
                     };
                 }
             }
@@ -1471,6 +1565,7 @@ fn run(
     let mut app = App::new(db.list_all()?, db.list_statuses()?, db.default_status_id()?);
     app.keymap = config.keymap;
     app.show_footer = config.footer;
+    app.week_start = config.week_start;
     // Shadowed bindings are legal but surprising (the longer sequence can
     // never fire), so say so once at startup.
     let warnings = app.keymap.shadow_warnings();
@@ -1565,7 +1660,11 @@ fn draw(frame: &mut ratatui::Frame, app: &mut App) {
     // inside the popup instead.
     let input_height = match app.mode {
         // The delete prompt lives in the status line, not the input line.
-        Mode::Tree | Mode::ConfirmDelete { .. } | Mode::StatusManage(_) | Mode::Help(_) => 0,
+        Mode::Tree
+        | Mode::ConfirmDelete { .. }
+        | Mode::StatusManage(_)
+        | Mode::Help(_)
+        | Mode::DueSelect { .. } => 0,
         Mode::Input { .. } | Mode::StatusSelect { .. } | Mode::FilterSelect => 1,
         Mode::Query(ref state) => match state.focus {
             // One-key menus stay on the screen-bottom line, where they are
@@ -1650,6 +1749,9 @@ fn draw(frame: &mut ratatui::Frame, app: &mut App) {
     if is_modal(&app.mode) {
         // Remembered for the half-page jump commands of the popup views.
         app.popup_height = draw_popup(frame, app, &today);
+    }
+    if let Mode::DueSelect { task_id, state } = &app.mode {
+        draw_calendar(frame, app, *task_id, state);
     }
 
     if let Mode::Input { editor, action } = &app.mode {
@@ -1765,6 +1867,43 @@ fn draw_popup(frame: &mut ratatui::Frame, app: &App, today: &str) -> usize {
         frame.render_widget(Paragraph::new(prompt), prompt_area);
     }
     content_area.height as usize
+}
+
+/// Draws the due-date calendar as a small bordered popup in the middle of
+/// the screen, sized to the month instead of the large modal popup.
+fn draw_calendar(
+    frame: &mut ratatui::Frame,
+    app: &App,
+    task_id: i64,
+    state: &calendar::CalendarState,
+) {
+    let due = app
+        .tasks
+        .iter()
+        .find(|task| task.id == task_id)
+        .and_then(|task| task.due.as_deref())
+        .and_then(|due| chrono::NaiveDate::parse_from_str(due, "%Y-%m-%d").ok());
+    let lines = calendar::lines(state, app.week_start, App::today_date(), due);
+    let area = frame.area();
+    // Two border columns plus one space of padding on each side.
+    let width = (calendar::WIDTH + 4).min(area.width);
+    let height = (lines.len() as u16 + 2).min(area.height);
+    let popup = Rect {
+        x: area.x + (area.width - width) / 2,
+        y: area.y + (area.height - height) / 2,
+        width,
+        height,
+    };
+    let block = Block::bordered().title(" due ");
+    let inner = block.inner(popup);
+    frame.render_widget(Clear, popup);
+    frame.render_widget(block, popup);
+    let padded = Rect {
+        x: inner.x + 1,
+        width: inner.width.saturating_sub(2),
+        ..inner
+    };
+    frame.render_widget(Paragraph::new(lines), padded);
 }
 
 /// The popup's border title, cut to what the border can show.
@@ -2978,14 +3117,38 @@ mod tests {
         assert_eq!(db.list_all().unwrap()[0].status_id, Some(ready));
     }
 
-    // Tests that "t" opens the due input prefilled with the current date.
-    // Given: a database task with due = 2026-09-15, cursor on it
-    // When: "t" is pressed in the Tree context
-    // Then: the mode becomes Input targeting that task's due date, with the
-    //       editor prefilled with the stored date and a prompt naming the
-    //       expected format
+    /// The calendar's cursor date in DueSelect mode.
+    fn calendar_cursor(app: &App) -> chrono::NaiveDate {
+        match &app.mode {
+            Mode::DueSelect { state, .. } => state.cursor,
+            _ => panic!("the due calendar should be open"),
+        }
+    }
+
+    fn date(text: &str) -> chrono::NaiveDate {
+        chrono::NaiveDate::parse_from_str(text, "%Y-%m-%d").unwrap()
+    }
+
+    /// Opens the due calendar, switches to typing and empties the prefill.
+    fn open_empty_due_text(app: &mut App, db: &Db) {
+        app.handle_key(db, key::Key::Char('t')).unwrap();
+        app.handle_key(db, key::Key::Char('i')).unwrap();
+        let typed = match &app.mode {
+            Mode::Input { editor, .. } => editor.text().chars().count(),
+            _ => panic!("i should switch to the due text input"),
+        };
+        for _ in 0..typed {
+            app.handle_key(db, key::Key::Backspace).unwrap();
+        }
+    }
+
+    // Tests that "t" opens the calendar on the current due date.
+    // Given: a task with due = 2026-09-15
+    // When: "t" is pressed
+    // Then: the calendar is open for that task with the cursor on
+    //       2026-09-15, in the DueSelect key context
     #[test]
-    fn t_opens_due_input_prefilled_with_current_due() {
+    fn t_opens_the_calendar_on_the_current_due() {
         let db = Db::open_in_memory("test").unwrap();
         let target = db
             .create_task(tail(None), "t", Some(default_status(&db)))
@@ -2995,20 +3158,17 @@ mod tests {
 
         app.handle_key(&db, key::Key::Char('t')).unwrap();
 
-        let Mode::Input { editor, action } = &app.mode else {
-            panic!("t should enter input mode");
-        };
-        assert!(matches!(action, InputAction::SetDue(id) if *id == target.id));
-        assert_eq!(editor.text(), "2026-09-15");
-        assert_eq!(action.prompt(), "Due (YYYY-MM-DD): ");
+        assert!(matches!(app.mode, Mode::DueSelect { task_id, .. } if task_id == target.id));
+        assert_eq!(calendar_cursor(&app), date("2026-09-15"));
+        assert_eq!(app.context(), command::Context::DueSelect);
     }
 
-    // Tests the due input prefill for a task without a due date.
-    // Given: a database task with no due date
+    // Tests the calendar's start for a task without a due date.
+    // Given: a task with no due date
     // When: "t" is pressed
-    // Then: the editor opens empty
+    // Then: the cursor is on today
     #[test]
-    fn t_opens_empty_due_input_when_no_due_is_set() {
+    fn t_opens_the_calendar_on_today_without_a_due() {
         let db = Db::open_in_memory("test").unwrap();
         db.create_task(tail(None), "t", Some(default_status(&db)))
             .unwrap();
@@ -3016,14 +3176,109 @@ mod tests {
 
         app.handle_key(&db, key::Key::Char('t')).unwrap();
 
-        let Mode::Input { editor, .. } = &app.mode else {
-            panic!("t should enter input mode");
-        };
-        assert_eq!(editor.text(), "");
+        assert_eq!(calendar_cursor(&app), App::today_date());
     }
 
-    // Tests submitting a valid due date end to end.
-    // Given: two database tasks with the due input open for the second
+    // Tests picking a date in the calendar.
+    // Given: a task due 2026-09-15 with the calendar open
+    // When: "l" (next day) and Enter are pressed
+    // Then: the due date is 2026-09-16 and the calendar is closed
+    #[test]
+    fn calendar_moves_and_sets_the_due_date() {
+        let db = Db::open_in_memory("test").unwrap();
+        let target = db
+            .create_task(tail(None), "t", Some(default_status(&db)))
+            .unwrap();
+        db.set_due(target.id, Some("2026-09-15")).unwrap();
+        let mut app = app_for(&db, db.list_all().unwrap());
+        app.handle_key(&db, key::Key::Char('t')).unwrap();
+
+        press(&mut app, &db, "l");
+        app.handle_key(&db, key::Key::Enter).unwrap();
+
+        assert!(matches!(app.mode, Mode::Tree));
+        assert_eq!(db.list_all().unwrap()[0].due.as_deref(), Some("2026-09-16"));
+    }
+
+    // Tests the calendar's other keys.
+    // Given: a task due 2026-09-15 with the calendar open
+    // When: "j", "H" and "." are pressed in turn, then "-"
+    // Then: the cursor goes a week on (09-22), a month back (08-22) and to
+    //       today; "-" removes the due date and closes the calendar
+    #[test]
+    fn calendar_keys_move_by_week_month_and_to_today_and_clear() {
+        let db = Db::open_in_memory("test").unwrap();
+        let target = db
+            .create_task(tail(None), "t", Some(default_status(&db)))
+            .unwrap();
+        db.set_due(target.id, Some("2026-09-15")).unwrap();
+        let mut app = app_for(&db, db.list_all().unwrap());
+        app.handle_key(&db, key::Key::Char('t')).unwrap();
+
+        press(&mut app, &db, "j");
+        let after_week = calendar_cursor(&app);
+        press(&mut app, &db, "H");
+        let after_month = calendar_cursor(&app);
+        press(&mut app, &db, ".");
+        let after_today = calendar_cursor(&app);
+        press(&mut app, &db, "-");
+
+        assert_eq!(after_week, date("2026-09-22"));
+        assert_eq!(after_month, date("2026-08-22"));
+        assert_eq!(after_today, App::today_date());
+        assert!(matches!(app.mode, Mode::Tree));
+        assert_eq!(db.list_all().unwrap()[0].due, None);
+    }
+
+    // Tests switching from the calendar to typing a date.
+    // Given: a task due 2026-09-15 with the calendar moved to 09-16
+    // When: "i" is pressed
+    // Then: the due text input opens for that task, prefilled with the
+    //       cursor date and prompting for the format
+    #[test]
+    fn i_switches_to_typing_with_the_cursor_date() {
+        let db = Db::open_in_memory("test").unwrap();
+        let target = db
+            .create_task(tail(None), "t", Some(default_status(&db)))
+            .unwrap();
+        db.set_due(target.id, Some("2026-09-15")).unwrap();
+        let mut app = app_for(&db, db.list_all().unwrap());
+        app.handle_key(&db, key::Key::Char('t')).unwrap();
+
+        press(&mut app, &db, "li");
+
+        let Mode::Input { editor, action } = &app.mode else {
+            panic!("i should switch to the due text input");
+        };
+        assert!(matches!(action, InputAction::SetDue(id) if *id == target.id));
+        assert_eq!(editor.text(), "2026-09-16");
+        assert_eq!(action.prompt(), "Due (YYYY-MM-DD): ");
+    }
+
+    // Tests cancelling the calendar.
+    // Given: a task due 2026-09-15 with the calendar open and moved
+    // When: Esc is pressed
+    // Then: the calendar closes and the due date is unchanged
+    #[test]
+    fn esc_closes_the_calendar_without_change() {
+        let db = Db::open_in_memory("test").unwrap();
+        let target = db
+            .create_task(tail(None), "t", Some(default_status(&db)))
+            .unwrap();
+        db.set_due(target.id, Some("2026-09-15")).unwrap();
+        let mut app = app_for(&db, db.list_all().unwrap());
+        app.handle_key(&db, key::Key::Char('t')).unwrap();
+
+        press(&mut app, &db, "l");
+        app.handle_key(&db, key::Key::Esc).unwrap();
+
+        assert!(matches!(app.mode, Mode::Tree));
+        assert_eq!(db.list_all().unwrap()[0].due.as_deref(), Some("2026-09-15"));
+    }
+
+    // Tests submitting a typed due date end to end.
+    // Given: two database tasks with the due text input open (emptied)
+    //        for the second
     // When: "2026-09-15" is typed and confirmed
     // Then: the date is persisted, the mode returns to Tree, and the cursor
     //       stays on the same task
@@ -3037,8 +3292,8 @@ mod tests {
             .unwrap();
         let mut app = app_for(&db, db.list_all().unwrap());
         app.select_task(target.id);
+        open_empty_due_text(&mut app, &db);
 
-        app.handle_key(&db, key::Key::Char('t')).unwrap();
         press(&mut app, &db, "2026-09-15");
         app.handle_key(&db, key::Key::Enter).unwrap();
 
@@ -3049,9 +3304,9 @@ mod tests {
     }
 
     // Tests that confirming an emptied due input clears the date.
-    // Given: a database task with due = 2026-09-15 and the due input open
-    //        (prefilled with that date)
-    // When: the prefill is erased and the empty input is confirmed
+    // Given: a database task with due = 2026-09-15 and the due text input
+    //        open with its prefill erased
+    // When: the empty input is confirmed
     // Then: the stored due is NULL again and the mode returns to Tree
     #[test]
     fn submitting_empty_due_clears_the_date() {
@@ -3061,11 +3316,8 @@ mod tests {
             .unwrap();
         db.set_due(target.id, Some("2026-09-15")).unwrap();
         let mut app = app_for(&db, db.list_all().unwrap());
+        open_empty_due_text(&mut app, &db);
 
-        app.handle_key(&db, key::Key::Char('t')).unwrap();
-        for _ in 0.."2026-09-15".len() {
-            app.handle_key(&db, key::Key::Backspace).unwrap();
-        }
         app.handle_key(&db, key::Key::Enter).unwrap();
 
         assert!(matches!(app.mode, Mode::Tree));
@@ -3073,7 +3325,7 @@ mod tests {
     }
 
     // Tests that an invalid date keeps the input open for correction.
-    // Given: a database task with the due input open
+    // Given: a database task with the due text input open (emptied)
     // When: the malformed date "2026-13-99" is typed and confirmed
     // Then: an error notice appears in the status line, the mode stays
     //       Input with the typed text preserved (nothing to retype), and
@@ -3084,8 +3336,8 @@ mod tests {
         db.create_task(tail(None), "t", Some(default_status(&db)))
             .unwrap();
         let mut app = app_for(&db, db.list_all().unwrap());
+        open_empty_due_text(&mut app, &db);
 
-        app.handle_key(&db, key::Key::Char('t')).unwrap();
         press(&mut app, &db, "2026-13-99");
         app.handle_key(&db, key::Key::Enter).unwrap();
 
