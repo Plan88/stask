@@ -8,7 +8,11 @@ use std::sync::{Arc, Mutex, PoisonError};
 use engine::Db;
 use rmcp::handler::server::router::tool::ToolRouter;
 use rmcp::handler::server::wrapper::{Json, Parameters};
-use rmcp::model::{Implementation, ServerCapabilities, ServerConfig};
+use rmcp::model::{
+    Implementation, InitializeRequestParams, InitializeResult, ServerCapabilities, ServerConfig,
+};
+use rmcp::service::RequestContext;
+use rmcp::{ErrorData, RoleServer};
 use rmcp::{ServerHandler, ServiceExt, tool, tool_handler, tool_router};
 
 mod tools;
@@ -48,6 +52,15 @@ impl StaskServer {
     fn with_db<T>(&self, f: impl FnOnce(&Db) -> T) -> T {
         let db = self.db.lock().unwrap_or_else(PoisonError::into_inner);
         f(&db)
+    }
+
+    /// Records the client's name as the actor of every later change, so a
+    /// person sees e.g. `undid (mcp:claude-code): ...` in the TUI.
+    fn adopt_client_name(&self, name: &str) {
+        if !name.is_empty() {
+            let mut db = self.db.lock().unwrap_or_else(PoisonError::into_inner);
+            db.set_actor(&format!("mcp:{name}"));
+        }
     }
 }
 
@@ -101,10 +114,141 @@ impl StaskServer {
         self.with_db(|db| tools::search_tasks(db, args, &today()))
             .map(Json)
     }
-}
 
+    #[tool(
+        description = "Create one task. Omit status for the default status, or set as_category \
+                       for a task without a status that only groups its children.",
+        annotations(destructive_hint = false)
+    )]
+    async fn create_task(
+        &self,
+        Parameters(args): Parameters<tools::CreateTaskArgs>,
+    ) -> Result<Json<view::TaskView>, String> {
+        self.with_db(|db| tools::create_task(db, args)).map(Json)
+    }
+
+    #[tool(
+        description = "Create a tree of up to 200 tasks in one step (undone together). `nodes` is a \
+                       flat list; a node nests under an earlier node via parent_index.",
+        annotations(destructive_hint = false)
+    )]
+    async fn create_tasks(
+        &self,
+        Parameters(args): Parameters<tools::CreateTasksArgs>,
+    ) -> Result<Json<tools::CreatedTasks>, String> {
+        self.with_db(|db| tools::create_tasks(db, args)).map(Json)
+    }
+
+    #[tool(description = "Rename a task.", annotations(destructive_hint = false))]
+    async fn rename_task(
+        &self,
+        Parameters(args): Parameters<tools::RenameTaskArgs>,
+    ) -> Result<Json<view::TaskView>, String> {
+        self.with_db(|db| tools::rename_task(db, args)).map(Json)
+    }
+
+    #[tool(
+        description = "Set a task's status, by id or label.",
+        annotations(destructive_hint = false)
+    )]
+    async fn set_status(
+        &self,
+        Parameters(args): Parameters<tools::SetStatusArgs>,
+    ) -> Result<Json<view::TaskView>, String> {
+        self.with_db(|db| tools::set_status(db, args)).map(Json)
+    }
+
+    #[tool(
+        description = "Remove a task's status, making it a category.",
+        annotations(destructive_hint = false)
+    )]
+    async fn clear_status(
+        &self,
+        Parameters(args): Parameters<tools::TaskIdArgs>,
+    ) -> Result<Json<view::TaskView>, String> {
+        self.with_db(|db| tools::clear_status(db, args)).map(Json)
+    }
+
+    #[tool(
+        description = "Set a task's due date (YYYY-MM-DD).",
+        annotations(destructive_hint = false)
+    )]
+    async fn set_due(
+        &self,
+        Parameters(args): Parameters<tools::SetDueArgs>,
+    ) -> Result<Json<view::TaskView>, String> {
+        self.with_db(|db| tools::set_due(db, args)).map(Json)
+    }
+
+    #[tool(
+        description = "Remove a task's due date.",
+        annotations(destructive_hint = false)
+    )]
+    async fn clear_due(
+        &self,
+        Parameters(args): Parameters<tools::TaskIdArgs>,
+    ) -> Result<Json<view::TaskView>, String> {
+        self.with_db(|db| tools::clear_due(db, args)).map(Json)
+    }
+
+    #[tool(
+        description = "Replace a task's whole note (Markdown).",
+        annotations(destructive_hint = false)
+    )]
+    async fn set_note(
+        &self,
+        Parameters(args): Parameters<tools::SetNoteArgs>,
+    ) -> Result<Json<view::TaskView>, String> {
+        self.with_db(|db| tools::set_note(db, args)).map(Json)
+    }
+
+    #[tool(
+        description = "Move a task (with its subtree) under another task or right after one.",
+        annotations(destructive_hint = false)
+    )]
+    async fn move_task(
+        &self,
+        Parameters(args): Parameters<tools::MoveTaskArgs>,
+    ) -> Result<Json<view::TaskView>, String> {
+        self.with_db(|db| tools::move_task(db, args)).map(Json)
+    }
+
+    #[tool(
+        description = "Delete a task and all of its descendants. Returns how many were removed.",
+        annotations(destructive_hint = true)
+    )]
+    async fn delete_task(
+        &self,
+        Parameters(args): Parameters<tools::TaskIdArgs>,
+    ) -> Result<Json<tools::Deleted>, String> {
+        self.with_db(|db| tools::delete_task(db, args)).map(Json)
+    }
+
+    #[tool(
+        description = "Undo your own latest change. Fails if the latest change in the shared \
+                       history was made by someone else (e.g. the person in the TUI)."
+    )]
+    async fn undo(&self) -> Result<Json<tools::HistoryResult>, String> {
+        self.with_db(tools::undo).map(Json)
+    }
+
+    #[tool(description = "Redo the change you undid last.")]
+    async fn redo(&self) -> Result<Json<tools::HistoryResult>, String> {
+        self.with_db(tools::redo).map(Json)
+    }
+}
 #[tool_handler(router = self.tool_router)]
 impl ServerHandler for StaskServer {
+    async fn initialize(
+        &self,
+        request: InitializeRequestParams,
+        context: RequestContext<RoleServer>,
+    ) -> Result<InitializeResult, ErrorData> {
+        self.adopt_client_name(&request.client_info.name);
+        context.peer.set_peer_info(request.clone());
+        self.negotiate_initialize(&request)
+    }
+
     fn get_info(&self) -> ServerConfig {
         ServerConfig::new(ServerCapabilities::builder().enable_tools().build())
             .with_server_info(Implementation::new("stask", env!("CARGO_PKG_VERSION")))

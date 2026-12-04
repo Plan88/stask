@@ -7,7 +7,7 @@ struct Server {
     child: Child,
     stdin: ChildStdin,
     stdout: BufReader<std::process::ChildStdout>,
-    _dir: tempfile::TempDir,
+    dir: tempfile::TempDir,
 }
 
 impl Server {
@@ -30,7 +30,7 @@ impl Server {
             child,
             stdin,
             stdout,
-            _dir: dir,
+            dir,
         }
     }
 
@@ -66,6 +66,10 @@ impl Server {
 }
 
 impl Server {
+    fn db_path(&self) -> std::path::PathBuf {
+        self.dir.path().join("stask.db")
+    }
+
     /// Sends one request and returns its result (or error) object.
     fn request(&mut self, id: i64, method: &str, params: serde_json::Value) -> serde_json::Value {
         self.send(serde_json::json!({
@@ -153,4 +157,74 @@ fn mcp_server_runs_a_tool() {
 
     let statuses = result["structuredContent"]["statuses"].as_array().cloned();
     assert_eq!(statuses.map(|s| s.len()), Some(5), "got {result}");
+}
+
+// Tests that an agent's change is recorded under the client's name.
+// Given: `stask mcp` initialized by a client named "test-client"
+// When: the client creates a task, and a TUI handle on the same file undoes
+//       the latest step
+// Then: the undo names the actor "mcp:test-client" and the task is gone
+#[test]
+fn mcp_changes_carry_the_client_name() {
+    let mut server = Server::start();
+    server.initialize();
+
+    let created = server.call(
+        2,
+        "create_task",
+        serde_json::json!({ "title": "from agent" }),
+    );
+    let tui = engine::Db::open(&server.db_path(), "tui").unwrap();
+    let undone = tui.undo().unwrap().unwrap();
+
+    assert_eq!(
+        created["structuredContent"]["title"], "from agent",
+        "got {created}"
+    );
+    assert_eq!(undone.actor, "mcp:test-client");
+    assert!(tui.list_all().unwrap().is_empty());
+}
+
+// Tests that engine errors come back as tool errors, not protocol errors.
+// Given: an initialized `stask mcp` on a fresh database
+// When: the client deletes task 999
+// Then: the result is marked isError and its text names the task
+#[test]
+fn mcp_tool_errors_are_reported_as_results() {
+    let mut server = Server::start();
+    server.initialize();
+
+    let result = server.call(2, "delete_task", serde_json::json!({ "id": 999 }));
+
+    assert_eq!(result["isError"], true, "got {result}");
+    assert!(
+        result["content"][0]["text"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("999")
+    );
+}
+
+// Tests the hints clients use to decide when to ask for approval.
+// Given: an initialized `stask mcp`
+// When: the client lists the tools
+// Then: delete_task is destructive and create_task is not
+#[test]
+fn mcp_marks_only_deletion_as_destructive() {
+    let mut server = Server::start();
+    server.initialize();
+
+    let tools = server.request(2, "tools/list", serde_json::json!({}))["result"]["tools"].clone();
+    let hint = |name: &str| {
+        tools
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|tool| tool["name"] == name)
+            .unwrap_or_else(|| panic!("{name} missing"))["annotations"]["destructiveHint"]
+            .clone()
+    };
+
+    assert_eq!(hint("delete_task"), true);
+    assert_eq!(hint("create_task"), false);
 }

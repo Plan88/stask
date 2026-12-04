@@ -231,6 +231,246 @@ pub fn search_tasks(db: &Db, args: SearchTasksArgs, today: &str) -> Result<TaskL
     Ok(capped(&catalog, tasks))
 }
 
+/// Most nodes one create_tasks call may create.
+pub const MAX_NODES: usize = 200;
+
+/// Where a task goes: under `parent_id` at the end (omit both, or give
+/// null, for the top level), or right after the task `after_id`.
+#[derive(Debug, Clone, Default, Deserialize, JsonSchema)]
+pub struct PlacementArg {
+    pub parent_id: Option<i64>,
+    pub after_id: Option<i64>,
+}
+
+#[derive(Debug, Clone, Deserialize, JsonSchema)]
+pub struct CreateTaskArgs {
+    pub title: String,
+    /// Where to put it; omit for the end of the top level.
+    pub placement: Option<PlacementArg>,
+    /// Its status; omit for the default status.
+    pub status: Option<StatusRef>,
+    /// Create a category (a task without a status) instead.
+    pub as_category: Option<bool>,
+}
+
+#[derive(Debug, Clone, Deserialize, JsonSchema)]
+pub struct NodeArg {
+    pub title: String,
+    /// Index of an earlier node in `nodes` to nest under; omit to place
+    /// this node at the call's placement.
+    pub parent_index: Option<usize>,
+    pub note: Option<String>,
+    pub status: Option<StatusRef>,
+    pub as_category: Option<bool>,
+}
+
+#[derive(Debug, Clone, Deserialize, JsonSchema)]
+pub struct CreateTasksArgs {
+    /// Where the nodes without parent_index go; omit for the top level.
+    pub placement: Option<PlacementArg>,
+    /// The tasks, parents before their children (at most 200).
+    pub nodes: Vec<NodeArg>,
+}
+
+#[derive(Debug, Clone, Deserialize, JsonSchema)]
+pub struct RenameTaskArgs {
+    pub id: i64,
+    pub title: String,
+}
+
+#[derive(Debug, Clone, Deserialize, JsonSchema)]
+pub struct SetStatusArgs {
+    pub id: i64,
+    pub status: StatusRef,
+}
+
+#[derive(Debug, Clone, Deserialize, JsonSchema)]
+pub struct SetDueArgs {
+    pub id: i64,
+    /// YYYY-MM-DD.
+    pub due: String,
+}
+
+#[derive(Debug, Clone, Deserialize, JsonSchema)]
+pub struct SetNoteArgs {
+    pub id: i64,
+    /// The whole new note (Markdown); replaces the old one.
+    pub note: String,
+}
+
+#[derive(Debug, Clone, Deserialize, JsonSchema)]
+pub struct MoveTaskArgs {
+    pub id: i64,
+    pub placement: PlacementArg,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, JsonSchema)]
+pub struct CreatedTasks {
+    /// The new tasks, in the order of `nodes`.
+    pub tasks: Vec<TaskView>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, JsonSchema)]
+pub struct Deleted {
+    /// How many tasks were removed (the task and its descendants).
+    pub deleted: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, JsonSchema)]
+pub struct HistoryResult {
+    /// What was undone or redone; null when there was nothing to do.
+    pub description: Option<String>,
+}
+
+fn engine_placement(arg: Option<PlacementArg>) -> Result<engine::Placement, String> {
+    match arg.unwrap_or_default() {
+        PlacementArg {
+            parent_id: Some(_),
+            after_id: Some(_),
+        } => Err("give either parent_id or after_id, not both".to_string()),
+        PlacementArg {
+            after_id: Some(sibling),
+            ..
+        } => Ok(engine::Placement::After(sibling)),
+        PlacementArg { parent_id, .. } => Ok(engine::Placement::Tail { parent: parent_id }),
+    }
+}
+
+/// The status a new task gets: the one named, none for a category, or
+/// the default.
+fn new_status(
+    db: &Db,
+    statuses: &[Status],
+    status: Option<&StatusRef>,
+    as_category: Option<bool>,
+) -> Result<Option<i64>, String> {
+    match (status, as_category.unwrap_or(false)) {
+        (Some(_), true) => Err("give either status or as_category, not both".to_string()),
+        (None, true) => Ok(None),
+        (Some(status), false) => resolve_status(statuses, status).map(Some),
+        (None, false) => db.default_status_id().map(Some).map_err(|e| message(&e)),
+    }
+}
+
+fn statuses(db: &Db) -> Result<Vec<Status>, String> {
+    db.list_statuses().map_err(|e| message(&e))
+}
+
+/// The task as it is now, after a write.
+fn view_of(db: &Db, id: i64) -> Result<TaskView, String> {
+    let catalog = catalog(db)?;
+    let task = catalog
+        .task(id)
+        .ok_or_else(|| engine::Error::TaskNotFound(id).to_string())?;
+    Ok(catalog.task_view(task))
+}
+
+pub fn create_task(db: &Db, args: CreateTaskArgs) -> Result<TaskView, String> {
+    let placement = engine_placement(args.placement)?;
+    let status = new_status(db, &statuses(db)?, args.status.as_ref(), args.as_category)?;
+    let task = db
+        .create_task(placement, &args.title, status)
+        .map_err(|e| message(&e))?;
+    view_of(db, task.id)
+}
+
+pub fn create_tasks(db: &Db, args: CreateTasksArgs) -> Result<CreatedTasks, String> {
+    if args.nodes.is_empty() {
+        return Err("nodes is empty".to_string());
+    }
+    if args.nodes.len() > MAX_NODES {
+        return Err(format!("at most {MAX_NODES} nodes per call"));
+    }
+    let placement = engine_placement(args.placement)?;
+    let statuses = statuses(db)?;
+    let nodes = args
+        .nodes
+        .into_iter()
+        .map(|node| {
+            Ok(engine::NewTask {
+                parent: node.parent_index,
+                status_id: new_status(db, &statuses, node.status.as_ref(), node.as_category)?,
+                title: node.title,
+                note: node.note.unwrap_or_default(),
+            })
+        })
+        .collect::<Result<Vec<_>, String>>()?;
+    let ids = db.create_tree(placement, &nodes).map_err(|e| message(&e))?;
+    let catalog = catalog(db)?;
+    Ok(CreatedTasks {
+        tasks: ids
+            .iter()
+            .filter_map(|id| catalog.task(*id))
+            .map(|task| catalog.task_view(task))
+            .collect(),
+    })
+}
+
+/// Runs one engine write on a task and returns the task afterwards.
+fn edit(
+    db: &Db,
+    id: i64,
+    write: impl FnOnce() -> Result<(), engine::Error>,
+) -> Result<TaskView, String> {
+    write().map_err(|e| message(&e))?;
+    view_of(db, id)
+}
+
+pub fn rename_task(db: &Db, args: RenameTaskArgs) -> Result<TaskView, String> {
+    edit(db, args.id, || db.rename_task(args.id, &args.title))
+}
+
+pub fn set_status(db: &Db, args: SetStatusArgs) -> Result<TaskView, String> {
+    let status = resolve_status(&statuses(db)?, &args.status)?;
+    edit(db, args.id, || db.set_status(args.id, Some(status)))
+}
+
+pub fn clear_status(db: &Db, args: TaskIdArgs) -> Result<TaskView, String> {
+    edit(db, args.id, || db.set_status(args.id, None))
+}
+
+pub fn set_due(db: &Db, args: SetDueArgs) -> Result<TaskView, String> {
+    edit(db, args.id, || db.set_due(args.id, Some(&args.due)))
+}
+
+pub fn clear_due(db: &Db, args: TaskIdArgs) -> Result<TaskView, String> {
+    edit(db, args.id, || db.set_due(args.id, None))
+}
+
+pub fn set_note(db: &Db, args: SetNoteArgs) -> Result<TaskView, String> {
+    edit(db, args.id, || db.set_note(args.id, &args.note))
+}
+
+pub fn move_task(db: &Db, args: MoveTaskArgs) -> Result<TaskView, String> {
+    let placement = engine_placement(Some(args.placement))?;
+    edit(db, args.id, || db.reparent(args.id, placement))
+}
+
+pub fn delete_task(db: &Db, args: TaskIdArgs) -> Result<Deleted, String> {
+    let deleted = db.delete_subtree(args.id).map_err(|e| message(&e))?;
+    Ok(Deleted { deleted })
+}
+
+fn history(
+    outcome: Result<Option<engine::UndoOutcome>, engine::Error>,
+) -> Result<HistoryResult, String> {
+    let outcome = outcome.map_err(|e| message(&e))?;
+    Ok(HistoryResult {
+        description: outcome.map(|o| o.description),
+    })
+}
+
+/// Undoes this session's latest step; fails if someone else made the
+/// latest step, so an agent never takes back a person's work.
+pub fn undo(db: &Db) -> Result<HistoryResult, String> {
+    history(db.undo_own())
+}
+
+/// Redoes the step this session undid last.
+pub fn redo(db: &Db) -> Result<HistoryResult, String> {
+    history(db.redo_own())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -469,5 +709,317 @@ mod tests {
         .unwrap();
 
         assert_eq!(titles(&found), ["design a", "design b"]);
+    }
+
+    fn create(db: &Db, title: &str, placement: Option<PlacementArg>) -> TaskView {
+        create_task(
+            db,
+            CreateTaskArgs {
+                title: title.to_string(),
+                placement,
+                status: None,
+                as_category: None,
+            },
+        )
+        .unwrap()
+    }
+
+    fn under(parent_id: i64) -> Option<PlacementArg> {
+        Some(PlacementArg {
+            parent_id: Some(parent_id),
+            after_id: None,
+        })
+    }
+
+    // Tests creating tasks with each placement and status choice.
+    // Given: an empty database
+    // When: a task "a" is created at the top, "b" under a with status
+    //       "done", "c" after a as a category
+    // Then: a gets the default status, b is Done under a, c is a category
+    //       right after a
+    #[test]
+    fn create_task_places_and_sets_status() {
+        let db = Db::open_in_memory("test").unwrap();
+
+        let a = create(&db, "a", None);
+        let b = create_task(
+            &db,
+            CreateTaskArgs {
+                title: "b".to_string(),
+                placement: under(a.id),
+                status: Some(StatusRef::Label("done".to_string())),
+                as_category: None,
+            },
+        )
+        .unwrap();
+        let c = create_task(
+            &db,
+            CreateTaskArgs {
+                title: "c".to_string(),
+                placement: Some(PlacementArg {
+                    parent_id: None,
+                    after_id: Some(a.id),
+                }),
+                status: None,
+                as_category: Some(true),
+            },
+        )
+        .unwrap();
+
+        assert_eq!(a.status.as_deref(), Some("Todo"));
+        assert_eq!(
+            (b.parent_id, b.status.as_deref()),
+            (Some(a.id), Some("Done"))
+        );
+        assert_eq!((c.parent_id, c.status.as_deref()), (None, None));
+    }
+
+    // Tests the create_task argument errors.
+    // Given: an empty database
+    // When: creating with both parent_id and after_id, with a status and
+    //       as_category, and under a missing parent
+    // Then: each fails with a message and nothing is created
+    #[test]
+    fn create_task_rejects_contradictory_or_missing_targets() {
+        let db = Db::open_in_memory("test").unwrap();
+        let attempt = |placement, status, as_category| {
+            create_task(
+                &db,
+                CreateTaskArgs {
+                    title: "t".to_string(),
+                    placement,
+                    status,
+                    as_category,
+                },
+            )
+        };
+
+        let both = attempt(
+            Some(PlacementArg {
+                parent_id: Some(1),
+                after_id: Some(1),
+            }),
+            None,
+            None,
+        );
+        let category_with_status = attempt(None, Some(StatusRef::Id(1)), Some(true));
+        let missing_parent = attempt(under(999), None, None);
+
+        assert!(both.unwrap_err().contains("after_id"));
+        assert!(category_with_status.unwrap_err().contains("as_category"));
+        assert!(missing_parent.unwrap_err().contains("999"));
+        assert!(db.list_all().unwrap().is_empty());
+    }
+
+    // Tests the single-task edits and their engine errors.
+    // Given: a task "t"
+    // When: it is renamed, given status "Doing" then cleared, given a due
+    //       date then cleared, given a note; and each edit is tried on
+    //       task 999 and with a bad date
+    // Then: every edit shows in the returned task, and the failures name
+    //       the problem
+    #[test]
+    fn single_task_edits_apply_or_report() {
+        let db = Db::open_in_memory("test").unwrap();
+        let t = create(&db, "t", None);
+
+        let renamed = rename_task(
+            &db,
+            RenameTaskArgs {
+                id: t.id,
+                title: "u".to_string(),
+            },
+        )
+        .unwrap();
+        let doing = set_status(
+            &db,
+            SetStatusArgs {
+                id: t.id,
+                status: StatusRef::Label("Doing".to_string()),
+            },
+        )
+        .unwrap();
+        let cleared = clear_status(&db, TaskIdArgs { id: t.id }).unwrap();
+        let due = set_due(
+            &db,
+            SetDueArgs {
+                id: t.id,
+                due: "2026-12-31".to_string(),
+            },
+        )
+        .unwrap();
+        let no_due = clear_due(&db, TaskIdArgs { id: t.id }).unwrap();
+        set_note(
+            &db,
+            SetNoteArgs {
+                id: t.id,
+                note: "n".to_string(),
+            },
+        )
+        .unwrap();
+
+        assert_eq!(renamed.title, "u");
+        assert_eq!(doing.status.as_deref(), Some("Doing"));
+        assert_eq!(cleared.status, None);
+        assert_eq!(due.due.as_deref(), Some("2026-12-31"));
+        assert_eq!(no_due.due, None);
+        assert_eq!(get_task(&db, TaskIdArgs { id: t.id }).unwrap().note, "n");
+        let missing = rename_task(
+            &db,
+            RenameTaskArgs {
+                id: 999,
+                title: "x".to_string(),
+            },
+        );
+        assert!(missing.unwrap_err().contains("999"));
+        let bad_date = set_due(
+            &db,
+            SetDueArgs {
+                id: t.id,
+                due: "tomorrow".to_string(),
+            },
+        );
+        assert!(bad_date.unwrap_err().contains("tomorrow"));
+    }
+
+    // Tests moving and deleting.
+    // Given: tasks a and b at the top, b with a child
+    // When: b is moved under a, moving a under b is tried, and then b is
+    //       deleted
+    // Then: the move lands b under a; the cycle is refused; the delete
+    //       reports 2 tasks gone
+    #[test]
+    fn move_and_delete_tasks() {
+        let db = Db::open_in_memory("test").unwrap();
+        let a = create(&db, "a", None);
+        let b = create(&db, "b", None);
+        create(&db, "child", under(b.id));
+
+        let moved = move_task(
+            &db,
+            MoveTaskArgs {
+                id: b.id,
+                placement: under(a.id).unwrap(),
+            },
+        )
+        .unwrap();
+        let cycle = move_task(
+            &db,
+            MoveTaskArgs {
+                id: a.id,
+                placement: under(b.id).unwrap(),
+            },
+        );
+        let deleted = delete_task(&db, TaskIdArgs { id: b.id }).unwrap();
+
+        assert_eq!(moved.parent_id, Some(a.id));
+        assert!(cycle.unwrap_err().contains("cannot move"));
+        assert_eq!(deleted.deleted, 2);
+        assert!(delete_task(&db, TaskIdArgs { id: b.id }).is_err());
+    }
+
+    fn node(title: &str, parent_index: Option<usize>) -> NodeArg {
+        NodeArg {
+            title: title.to_string(),
+            parent_index,
+            note: None,
+            status: None,
+            as_category: None,
+        }
+    }
+
+    // Tests creating a tree in one call, undone in one step.
+    // Given: nodes [project (category), design (under 0), build (under 0)]
+    // When: create_tasks runs and then undo
+    // Then: the tree exists with project as a category holding two
+    //       children; one undo removes all three
+    #[test]
+    fn create_tasks_builds_a_tree_undone_in_one_step() {
+        let db = Db::open_in_memory("test").unwrap();
+        let mut project = node("project", None);
+        project.as_category = Some(true);
+
+        let created = create_tasks(
+            &db,
+            CreateTasksArgs {
+                placement: None,
+                nodes: vec![project, node("design", Some(0)), node("build", Some(0))],
+            },
+        )
+        .unwrap();
+        let after_create = db.list_all().unwrap().len();
+        let undone = undo(&db).unwrap();
+
+        assert_eq!(created.tasks[0].status, None);
+        assert_eq!(created.tasks[0].child_count, 2);
+        assert_eq!(created.tasks[1].parent_id, Some(created.tasks[0].id));
+        assert_eq!(after_create, 3);
+        assert!(undone.description.is_some());
+        assert!(db.list_all().unwrap().is_empty());
+    }
+
+    // Tests the create_tasks limits.
+    // Given: an empty database
+    // When: a node names a later node as its parent, and when 201 nodes
+    //       are sent
+    // Then: both fail and nothing is created
+    #[test]
+    fn create_tasks_rejects_bad_parents_and_too_many_nodes() {
+        let db = Db::open_in_memory("test").unwrap();
+
+        let forward = create_tasks(
+            &db,
+            CreateTasksArgs {
+                placement: None,
+                nodes: vec![node("x", Some(1)), node("y", None)],
+            },
+        );
+        let too_many = create_tasks(
+            &db,
+            CreateTasksArgs {
+                placement: None,
+                nodes: (0..=MAX_NODES)
+                    .map(|n| node(&format!("t{n}"), None))
+                    .collect(),
+            },
+        );
+
+        assert!(forward.is_err());
+        assert!(too_many.unwrap_err().contains("200"));
+        assert!(db.list_all().unwrap().is_empty());
+    }
+
+    // Tests that an agent undoes and redoes only its own steps.
+    // Given: two handles on one file; the agent ("mcp:test") created a task
+    // When: the agent undoes and redoes; then the TUI renames the task and
+    //       the agent tries to undo
+    // Then: the agent's own undo and redo work; the last undo fails naming
+    //       the TUI, and the rename stays
+    #[test]
+    fn agent_undoes_only_its_own_steps() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("stask.db");
+        let agent = Db::open(&path, "mcp:test").unwrap();
+        let tui = Db::open(&path, "tui").unwrap();
+        let t = create(&agent, "t", None);
+
+        let undone = undo(&agent).unwrap();
+        let redone = redo(&agent).unwrap();
+        tui.rename_task(t.id, "renamed").unwrap();
+        let refused = undo(&agent);
+
+        assert!(undone.description.is_some() && redone.description.is_some());
+        assert!(refused.unwrap_err().contains("tui"));
+        assert_eq!(
+            get_task(&agent, TaskIdArgs { id: t.id })
+                .unwrap()
+                .task
+                .title,
+            "renamed"
+        );
+        assert_eq!(
+            undo(&Db::open_in_memory("x").unwrap()).unwrap().description,
+            None
+        );
     }
 }
