@@ -168,6 +168,14 @@ impl Db {
         )?)
     }
 
+    /// Starts a read-only transaction so that a read made of several
+    /// statements sees one committed state; in WAL mode each autocommit
+    /// statement could otherwise see a different one. It writes nothing,
+    /// so dropping it simply ends the read.
+    fn begin_read(&self) -> Result<rusqlite::Transaction<'_>, Error> {
+        Ok(self.conn.unchecked_transaction()?)
+    }
+
     fn max_undolog_seq(&self) -> Result<i64, Error> {
         let seq = self
             .conn
@@ -421,9 +429,7 @@ impl Db {
     /// Reads statuses, tasks and the default status as one consistent
     /// snapshot.
     pub fn load_all(&self) -> Result<Snapshot, Error> {
-        // A deferred transaction pins one read snapshot (WAL) for all three
-        // queries; it writes nothing, so dropping it just ends the read.
-        let tx = self.conn.unchecked_transaction()?;
+        let tx = self.begin_read()?;
         Ok(Snapshot {
             statuses: query_statuses(&tx)?,
             tasks: query_all_tasks(&tx)?,
@@ -662,19 +668,21 @@ impl Db {
 
     /// Counts the tasks in the subtree rooted at `id`, the root included.
     pub fn count_subtree(&self, id: i64) -> Result<i64, Error> {
-        ensure_task_exists(&self.conn, id)?;
-        Ok(collect_subtree_ids(&self.conn, id)?.len() as i64)
+        let tx = self.begin_read()?;
+        ensure_task_exists(&tx, id)?;
+        Ok(collect_subtree_ids(&tx, id)?.len() as i64)
     }
 
     /// Captures the subtree rooted at `id` as a detached snapshot: titles,
     /// notes and shape, in preorder with siblings in display order. Reads
     /// only, so it records no undo step.
     pub fn snapshot_subtree(&self, id: i64) -> Result<TaskSnapshot, Error> {
-        ensure_task_exists(&self.conn, id)?;
-        let ids = collect_subtree_ids(&self.conn, id)?;
-        let mut stmt = self
-            .conn
-            .prepare("SELECT parent_id, title, note FROM tasks WHERE id = ?1")?;
+        // One read transaction: a row moved out of the subtree between
+        // statements would otherwise be captured as an extra root.
+        let tx = self.begin_read()?;
+        ensure_task_exists(&tx, id)?;
+        let ids = collect_subtree_ids(&tx, id)?;
+        let mut stmt = tx.prepare("SELECT parent_id, title, note FROM tasks WHERE id = ?1")?;
         let mut index_of = std::collections::HashMap::with_capacity(ids.len());
         let mut nodes = Vec::with_capacity(ids.len());
         for (index, &task_id) in ids.iter().enumerate() {
@@ -889,47 +897,46 @@ impl Db {
             Sort::Created => sql.push_str(" ORDER BY t.created_at DESC, t.id"),
             Sort::Title => sql.push_str(" ORDER BY t.title, t.id"),
         }
-        let mut stmt = self.conn.prepare(&sql)?;
+        let tx = self.begin_read()?;
+        let mut stmt = tx.prepare(&sql)?;
         let mut tasks = stmt
             .query_map(rusqlite::params_from_iter(params), task_from_row)?
             .collect::<Result<Vec<_>, _>>()?;
         if query.sort == Sort::TreeOrder {
             // Matches can sit at any depth, so their relative order is the
             // whole tree's depth-first order, not anything SQL can sort by.
-            let position = self.tree_order_positions()?;
+            let position = tree_order_positions(&tx)?;
             tasks.sort_by_key(|task| position.get(&task.id).copied().unwrap_or(usize::MAX));
         }
         Ok(tasks)
     }
+}
 
-    /// Maps every task id to its position in a depth-first walk of the whole
-    /// tree (parents before children, siblings by display order). Walks with
-    /// an explicit stack because tree depth is unbounded.
-    fn tree_order_positions(&self) -> Result<std::collections::HashMap<i64, usize>, Error> {
-        let mut children: std::collections::HashMap<Option<i64>, Vec<i64>> =
-            std::collections::HashMap::new();
-        let mut stmt = self
-            .conn
-            .prepare("SELECT id, parent_id FROM tasks ORDER BY display_order DESC")?;
-        let rows = stmt.query_map([], |row| {
-            Ok((row.get::<_, i64>(0)?, row.get::<_, Option<i64>>(1)?))
-        })?;
-        for row in rows {
-            let (id, parent_id) = row?;
-            children.entry(parent_id).or_default().push(id);
-        }
-        let mut position = std::collections::HashMap::new();
-        // Each group was collected in descending display order, so popping
-        // off the stack yields siblings in ascending display order.
-        let mut stack = children.remove(&None).unwrap_or_default();
-        while let Some(id) = stack.pop() {
-            position.insert(id, position.len());
-            if let Some(group) = children.remove(&Some(id)) {
-                stack.extend(group);
-            }
-        }
-        Ok(position)
+/// Maps every task id to its position in a depth-first walk of the whole
+/// tree (parents before children, siblings by display order). Walks with
+/// an explicit stack because tree depth is unbounded.
+fn tree_order_positions(conn: &Connection) -> Result<std::collections::HashMap<i64, usize>, Error> {
+    let mut children: std::collections::HashMap<Option<i64>, Vec<i64>> =
+        std::collections::HashMap::new();
+    let mut stmt = conn.prepare("SELECT id, parent_id FROM tasks ORDER BY display_order DESC")?;
+    let rows = stmt.query_map([], |row| {
+        Ok((row.get::<_, i64>(0)?, row.get::<_, Option<i64>>(1)?))
+    })?;
+    for row in rows {
+        let (id, parent_id) = row?;
+        children.entry(parent_id).or_default().push(id);
     }
+    let mut position = std::collections::HashMap::new();
+    // Each group was collected in descending display order, so popping
+    // off the stack yields siblings in ascending display order.
+    let mut stack = children.remove(&None).unwrap_or_default();
+    while let Some(id) = stack.pop() {
+        position.insert(id, position.len());
+        if let Some(group) = children.remove(&Some(id)) {
+            stack.extend(group);
+        }
+    }
+    Ok(position)
 }
 
 fn query_statuses(conn: &Connection) -> Result<Vec<Status>, Error> {
