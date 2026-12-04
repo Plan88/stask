@@ -84,9 +84,10 @@ pub fn filter_visible_ids(
     if filter == Filter::All {
         return None;
     }
+    let rollup = engine::Rollup::compute(tasks, statuses);
     let mut visible: HashSet<i64> = tasks
         .iter()
-        .filter(|task| task_matches_filter(task, statuses, filter, today))
+        .filter(|task| rollup.matches(task, filter, today))
         .map(|task| task.id)
         .collect();
     let parent_of: std::collections::HashMap<i64, Option<i64>> =
@@ -106,27 +107,6 @@ pub fn filter_visible_ids(
         }
     }
     Some(visible)
-}
-
-/// Whether a task itself satisfies `filter`. A status id matching no
-/// definition (possible only through outside edits of the database file) is
-/// treated as open so broken data stays visible instead of vanishing.
-fn task_matches_filter(task: &Task, statuses: &[Status], filter: Filter, today: &str) -> bool {
-    let kind = statuses
-        .iter()
-        .find(|s| s.id == task.status_id)
-        .map(|s| s.kind)
-        .unwrap_or(engine::StatusKind::Open);
-    match filter {
-        Filter::All => true,
-        Filter::Open => kind == engine::StatusKind::Open,
-        Filter::Status(status_id) => task.status_id == status_id,
-        // Stored dates are canonical YYYY-MM-DD (enforced on write), so
-        // plain string comparison is a correct date comparison.
-        Filter::Overdue => {
-            kind == engine::StatusKind::Open && task.due.as_deref().is_some_and(|due| due < today)
-        }
-    }
 }
 
 /// Target for creating a sibling right below the selected row. With no
@@ -258,7 +238,7 @@ mod tests {
             parent_id,
             display_order,
             title: format!("task {id}"),
-            status_id: 1,
+            status_id: Some(1),
             due: None,
             note: String::new(),
             created_at: String::new(),
@@ -776,7 +756,7 @@ mod tests {
 
     fn task_with_status(id: i64, parent_id: Option<i64>, status_id: i64) -> Task {
         Task {
-            status_id,
+            status_id: Some(status_id),
             ..task(id, parent_id, id)
         }
     }
@@ -827,6 +807,34 @@ mod tests {
         let ids = filter_visible_ids(&tasks, &open_and_done(), Filter::Open, TODAY).unwrap();
 
         assert_eq!(ids, HashSet::from([1, 11]));
+    }
+
+    // Tests the Open filter on categories (tasks without a status), which
+    // are judged by their direct children.
+    // Given: category 1 whose only child is done; category 2 with a todo
+    //        child; category 3 over done task 31 over todo subtask 311
+    // When: the visible ids for Filter::Open are computed
+    // Then: category 1 and its done child are hidden; category 2 and its
+    //       child show; 3 and 31 show only as ancestors of the todo 311
+    #[test]
+    fn filter_visible_ids_open_judges_categories_by_their_children() {
+        let category = |id, parent_id| Task {
+            status_id: None,
+            ..task(id, parent_id, id)
+        };
+        let tasks = vec![
+            category(1, None),
+            task_with_status(11, Some(1), 2),
+            category(2, None),
+            task_with_status(21, Some(2), 1),
+            category(3, None),
+            task_with_status(31, Some(3), 2),
+            task_with_status(311, Some(31), 1),
+        ];
+
+        let ids = filter_visible_ids(&tasks, &open_and_done(), Filter::Open, TODAY).unwrap();
+
+        assert_eq!(ids, HashSet::from([2, 21, 3, 31, 311]));
     }
 
     // Tests that a task with an undefined status id stays visible.

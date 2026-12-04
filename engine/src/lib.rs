@@ -1,10 +1,12 @@
 mod db;
 mod query;
+mod rollup;
 mod status;
 mod task;
 
 pub use db::{Db, Snapshot, UndoOutcome};
 pub use query::{Filter, Query, Sort};
+pub use rollup::Rollup;
 pub use status::{Status, StatusKind, StatusMove};
 pub use task::{Placement, Task, TaskMove, TaskSnapshot};
 

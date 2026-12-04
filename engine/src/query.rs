@@ -2,7 +2,7 @@
 /// everything; hiding finished work is one keystroke away (`f`, then `o`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum Filter {
-    /// Only tasks whose status kind is open.
+    /// Only tasks that still need work (see `Rollup`).
     Open,
     #[default]
     All,
@@ -10,6 +10,8 @@ pub enum Filter {
     Status(i64),
     /// Only open tasks whose due date has passed.
     Overdue,
+    /// Only plain categories: tasks without a status.
+    NoStatus,
 }
 
 /// Result order of a search. Everything except TreeOrder produces a flat,

@@ -114,6 +114,7 @@ pub fn filter_name(filter: Filter, statuses: &[Status]) -> String {
         Filter::Open => "open".to_string(),
         Filter::All => "all".to_string(),
         Filter::Overdue => "overdue".to_string(),
+        Filter::NoStatus => "no status".to_string(),
         Filter::Status(status_id) => statuses
             .iter()
             .find(|s| s.id == status_id)
@@ -408,7 +409,7 @@ mod tests {
             parent_id,
             display_order: id,
             title: title.to_string(),
-            status_id,
+            status_id: Some(status_id),
             due: None,
             note: String::new(),
             created_at: String::new(),
@@ -527,7 +528,7 @@ mod tests {
             parent_id: None,
             display_order: 0,
             title: "t".to_string(),
-            status_id: 1,
+            status_id: Some(1),
             due: None,
             note: String::new(),
             created_at: String::new(),
