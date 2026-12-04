@@ -195,6 +195,9 @@ struct App {
     /// Status applied to newly created tasks.
     default_status_id: i64,
     tasks: Vec<Task>,
+    /// Openness and progress derived from `tasks` and `statuses`; kept in
+    /// step with both so rows render from the same facts the filter uses.
+    rollup: engine::Rollup,
     expanded: HashSet<i64>,
     rows: Vec<tree::Row>,
     /// Index into `rows`, i.e. cursor position among visible lines.
@@ -234,6 +237,7 @@ struct App {
 impl App {
     fn new(tasks: Vec<Task>, statuses: Vec<Status>, default_status_id: i64) -> Self {
         let mut app = Self {
+            rollup: engine::Rollup::compute(&tasks, &statuses),
             statuses,
             default_status_id,
             tasks,
@@ -301,6 +305,7 @@ impl App {
         {
             self.zoom_root = None;
         }
+        self.rollup = engine::Rollup::compute(&self.tasks, &self.statuses);
         let visible =
             tree::filter_visible_ids(&self.tasks, &self.statuses, self.filter, &Self::today());
         self.rows = tree::build_visible_rows(
@@ -428,26 +433,36 @@ impl App {
                     self.mode = Mode::Help(state);
                 }
             }
-            Mode::StatusSelect { task_id } => match key {
-                key::Key::Esc => self.mode = Mode::Tree,
-                key::Key::Char(c) => {
-                    // Keys come from the user's status definitions, not the
-                    // keymap; unbound keys are ignored so a typo cannot
-                    // close the menu or change anything.
-                    let status_id = self
+            Mode::StatusSelect { task_id } => {
+                // The keymap is asked first, so its fixed "none" key wins
+                // over a status that happens to use the same key.
+                let command = self.keymap.lookup(
+                    command::Context::StatusSelect,
+                    key::KeySeq::from(key).as_slice(),
+                );
+                let chosen = match (command, key) {
+                    (keymap::Lookup::Match(id::STATUS_CLEAR), _) => Some(None),
+                    (_, key::Key::Esc) => {
+                        self.mode = Mode::Tree;
+                        None
+                    }
+                    // Other keys come from the user's status definitions;
+                    // unbound ones are ignored so a typo cannot close the
+                    // menu or change anything.
+                    (_, key::Key::Char(c)) => self
                         .statuses
                         .iter()
                         .find(|status| status.key == c)
-                        .map(|status| status.id);
-                    if let Some(status_id) = status_id {
-                        db.set_status(task_id, Some(status_id))?;
-                        self.mode = Mode::Tree;
-                        self.reload(db)?;
-                        self.select_task(task_id);
-                    }
+                        .map(|status| Some(status.id)),
+                    _ => None,
+                };
+                if let Some(status_id) = chosen {
+                    db.set_status(task_id, status_id)?;
+                    self.mode = Mode::Tree;
+                    self.reload(db)?;
+                    self.select_task(task_id);
                 }
-                _ => {}
-            },
+            }
         }
         Ok(())
     }
@@ -850,13 +865,13 @@ impl App {
             return Ok(());
         };
         let task = &self.tasks[row.task_index];
-        let Some(status_id) = task.status_id.and_then(|current| {
-            status_cycle::adjacent_status_id(&self.statuses, current, direction)
-        }) else {
+        let Some(status_id) =
+            status_cycle::adjacent_status_id(&self.statuses, task.status_id, direction)
+        else {
             return Ok(());
         };
         let task_id = task.id;
-        db.set_status(task_id, Some(status_id))?;
+        db.set_status(task_id, status_id)?;
         self.reload(db)?;
         self.select_task(task_id);
         Ok(())
@@ -1120,6 +1135,7 @@ impl App {
     fn reload_statuses(&mut self, db: &Db) -> Result<(), engine::Error> {
         self.statuses = db.list_statuses()?;
         self.default_status_id = db.default_status_id()?;
+        self.rollup = engine::Rollup::compute(&self.tasks, &self.statuses);
         Ok(())
     }
 
@@ -1453,6 +1469,7 @@ fn draw(frame: &mut ratatui::Frame, app: &mut App) {
             tree::row_prefix(row.depth, row.has_children, is_expanded),
             task,
             &app.statuses,
+            &app.rollup,
             &today,
         )
     }))
@@ -1476,7 +1493,13 @@ fn draw(frame: &mut ratatui::Frame, app: &mut App) {
     }
     if let Mode::StatusSelect { .. } = &app.mode {
         frame.render_widget(
-            Paragraph::new(render::status_menu_line(&app.statuses)),
+            Paragraph::new(render::status_menu_line(
+                &app.statuses,
+                app.keymap
+                    .binding_for(command::Context::StatusSelect, id::STATUS_CLEAR)
+                    .map(keyspec::format_seq)
+                    .as_deref(),
+            )),
             input_area,
         );
     }
@@ -1665,6 +1688,7 @@ fn draw_popup_content(frame: &mut ratatui::Frame, app: &App, today: &str, area: 
                         task,
                         &app.statuses,
                         &app.tasks,
+                        &app.rollup,
                         state.editor.text(),
                         today,
                     ))
@@ -2324,6 +2348,67 @@ mod tests {
         assert_eq!(status_ids, [Some(default_status(&db)), Some(doing)]);
     }
 
+    // Tests turning a task into a category from the status menu.
+    // Given: a task with the default status and the status menu open
+    // When: "-" is pressed
+    // Then: the task has no status, the menu is closed, and the cursor
+    //       stays on the task
+    #[test]
+    fn dash_in_status_menu_clears_the_status() {
+        let db = Db::open_in_memory("test").unwrap();
+        let target = db
+            .create_task(tail(None), "t", Some(default_status(&db)))
+            .unwrap();
+        let mut app = app_for(&db, db.list_all().unwrap());
+        app.run_command(id::SET_STATUS);
+
+        app.handle_key(&db, key::Key::Char('-')).unwrap();
+
+        assert!(matches!(app.mode, Mode::Tree));
+        assert_eq!(db.list_all().unwrap()[0].status_id, None);
+        assert_eq!(selected_id(&app), Some(target.id));
+    }
+
+    // Tests that the fixed "none" key wins over a status using the same key.
+    // Given: a status whose key is "-", and a task with the status menu open
+    // When: "-" is pressed
+    // Then: the task's status is cleared rather than set to that status
+    #[test]
+    fn dash_clears_even_when_a_status_uses_it() {
+        let db = Db::open_in_memory("test").unwrap();
+        db.create_status("dash", engine::StatusKind::Open, "white", '-')
+            .unwrap();
+        db.create_task(tail(None), "t", Some(default_status(&db)))
+            .unwrap();
+        let mut app = app_for(&db, db.list_all().unwrap());
+        app.run_command(id::SET_STATUS);
+
+        app.handle_key(&db, key::Key::Char('-')).unwrap();
+
+        assert_eq!(db.list_all().unwrap()[0].status_id, None);
+    }
+
+    // Tests that the "none" key follows the config.
+    // Given: a config binding status.clear to "n" in status_select, and a
+    //        task with the status menu open
+    // When: "n" is pressed
+    // Then: the task's status is cleared
+    #[test]
+    fn rebound_status_clear_key_clears_the_status() {
+        let db = Db::open_in_memory("test").unwrap();
+        db.create_task(tail(None), "t", Some(default_status(&db)))
+            .unwrap();
+        let mut app = app_for(&db, db.list_all().unwrap());
+        app.keymap = config::parse("[keymap.status_select]\n\"status.clear\" = \"n\"\n")
+            .unwrap()
+            .keymap;
+        app.run_command(id::SET_STATUS);
+
+        app.handle_key(&db, key::Key::Char('n')).unwrap();
+
+        assert_eq!(db.list_all().unwrap()[0].status_id, None);
+    }
+
     // Tests cancelling the status menu.
     // Given: a database task with the status menu open for it
     // When: Esc is pressed
@@ -2413,10 +2498,11 @@ mod tests {
     // Given: a database task already on the last status in display order
     //        (cancelled kind, so the view filter is widened to All to keep
     //        the task's row selectable)
-    // When: Shift+j ("J") is pressed
-    // Then: the task wraps to the first status in display order
+    // When: Shift+j ("J") is pressed twice
+    // Then: the first press clears the status ("none" sits before the first
+    //       status), and the second wraps on to the first status
     #[test]
-    fn shift_j_from_last_status_wraps_to_first() {
+    fn shift_j_from_last_status_passes_none_then_wraps_to_first() {
         let db = Db::open_in_memory("test").unwrap();
         let target = db
             .create_task(tail(None), "t", Some(default_status(&db)))
@@ -2429,7 +2515,10 @@ mod tests {
         app.rebuild_rows();
 
         app.handle_key(&db, key::Key::Char('J')).unwrap();
+        let after_first = db.list_all().unwrap()[0].status_id;
+        app.handle_key(&db, key::Key::Char('J')).unwrap();
 
+        assert_eq!(after_first, None);
         assert_eq!(db.list_all().unwrap()[0].status_id, Some(statuses[0].id));
     }
 
@@ -4070,6 +4159,25 @@ mod tests {
         assert!(matches!(app.mode, Mode::Tree));
         assert_eq!(app.filter, engine::Filter::Open);
         assert!(app.rows.is_empty(), "the open filter hides done tasks");
+    }
+
+    // Tests narrowing the tree to categories (tasks without a status).
+    // Given: a category and a task with the default status
+    // When: "f" then "-" are pressed
+    // Then: the filter becomes NoStatus and only the category's row is left
+    #[test]
+    fn f_then_dash_shows_only_categories() {
+        let db = Db::open_in_memory("test").unwrap();
+        let category = db.create_task(tail(None), "category", None).unwrap();
+        db.create_task(tail(None), "task", Some(default_status(&db)))
+            .unwrap();
+        let mut app = app_for(&db, db.list_all().unwrap());
+
+        press(&mut app, &db, "f-");
+
+        assert_eq!(app.filter, engine::Filter::NoStatus);
+        assert_eq!(app.rows.len(), 1);
+        assert_eq!(selected_id(&app), Some(category.id));
     }
 
     // Tests filtering the tree to one status from the menu.
