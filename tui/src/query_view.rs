@@ -114,6 +114,7 @@ pub fn filter_name(filter: Filter, statuses: &[Status]) -> String {
         Filter::Open => "open".to_string(),
         Filter::All => "all".to_string(),
         Filter::Overdue => "overdue".to_string(),
+        Filter::NoStatus => "no status".to_string(),
         Filter::Status(status_id) => statuses
             .iter()
             .find(|s| s.id == status_id)

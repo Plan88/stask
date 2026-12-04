@@ -3,7 +3,7 @@ use std::path::Path;
 use rusqlite::Connection;
 
 use crate::{
-    Error, Filter, Placement, Query, Sort, Status, StatusKind, StatusMove, Task, TaskMove,
+    Error, Placement, Query, Rollup, Sort, Status, StatusKind, StatusMove, Task, TaskMove,
     TaskSnapshot, task::SnapshotNode,
 };
 
@@ -984,89 +984,81 @@ impl Db {
     }
 
     /// Runs one search/filter/sort request and returns the matching tasks as
-    /// a flat list. Text matching is a plain LIKE scan over titles and notes
-    /// (wildcards escaped, so the text is always literal); at personal-tool
-    /// scale that costs milliseconds and needs no index to keep in sync.
+    /// a flat list. Everything is read once and filtered in memory: at
+    /// personal-tool scale that costs milliseconds, needs no index to keep
+    /// in sync, and lets filters use the same `Rollup` as every other view.
+    ///
+    /// Text matches titles and notes as a literal substring, ignoring case
+    /// for ASCII letters only (the rule SQLite's LIKE used before).
     /// `today` (as `YYYY-MM-DD`) is passed in so overdue filtering stays a
     /// pure function of its inputs.
     pub fn search(&self, query: &Query, today: &str) -> Result<Vec<Task>, Error> {
-        let mut sql = String::from(
-            "SELECT t.id, t.parent_id, t.display_order, t.title, t.status_id, t.due, t.note,
-                    t.created_at, t.updated_at
-             FROM tasks t JOIN statuses s ON s.id = t.status_id WHERE 1 = 1",
-        );
-        let mut params: Vec<rusqlite::types::Value> = Vec::new();
-        if let Some(text) = &query.text {
-            let pattern = format!("%{}%", escape_like(text));
-            sql.push_str(" AND (t.title LIKE ? ESCAPE '\\' OR t.note LIKE ? ESCAPE '\\')");
-            params.push(pattern.clone().into());
-            params.push(pattern.into());
-        }
-        match query.filter {
-            Filter::All => {}
-            Filter::Open => sql.push_str(" AND s.kind = 'open'"),
-            Filter::Status(status_id) => {
-                sql.push_str(" AND t.status_id = ?");
-                params.push(status_id.into());
-            }
-            // Only tasks that can still be worked on count as overdue; a
-            // finished task's past due date is history, not a problem.
-            Filter::Overdue => {
-                sql.push_str(" AND t.due IS NOT NULL AND t.due < ? AND s.kind = 'open'");
-                params.push(today.to_string().into());
-            }
-            Filter::NoStatus => sql.push_str(" AND t.status_id IS NULL"),
-        }
+        let Snapshot {
+            statuses, tasks, ..
+        } = self.load_all()?;
+        let rollup = Rollup::compute(&tasks, &statuses);
+        let needle = query.text.as_deref().map(str::to_ascii_lowercase);
+        let contains =
+            |haystack: &str, needle: &str| haystack.to_ascii_lowercase().contains(needle);
+        let position = (query.sort == Sort::TreeOrder).then(|| tree_order_positions(&tasks));
+        let mut found: Vec<Task> = tasks
+            .iter()
+            .filter(|task| {
+                needle
+                    .as_deref()
+                    .is_none_or(|n| contains(&task.title, n) || contains(&task.note, n))
+            })
+            .filter(|task| rollup.matches(task, query.filter, today))
+            .cloned()
+            .collect();
         // Stored dates and timestamps are canonical fixed-width strings, so
         // plain string ordering is correct for all of them. The id tiebreak
         // keeps equal-key orders stable.
         match query.sort {
-            Sort::TreeOrder => {}
-            Sort::Due => sql.push_str(" ORDER BY t.due IS NULL, t.due, t.id"),
-            Sort::Updated => sql.push_str(" ORDER BY t.updated_at DESC, t.id"),
-            Sort::Created => sql.push_str(" ORDER BY t.created_at DESC, t.id"),
-            Sort::Title => sql.push_str(" ORDER BY t.title, t.id"),
-        }
-        let tx = self.begin_read()?;
-        let mut stmt = tx.prepare(&sql)?;
-        let mut tasks = stmt
-            .query_map(rusqlite::params_from_iter(params), task_from_row)?
-            .collect::<Result<Vec<_>, _>>()?;
-        if query.sort == Sort::TreeOrder {
             // Matches can sit at any depth, so their relative order is the
-            // whole tree's depth-first order, not anything SQL can sort by.
-            let position = tree_order_positions(&tx)?;
-            tasks.sort_by_key(|task| position.get(&task.id).copied().unwrap_or(usize::MAX));
+            // whole tree's depth-first order.
+            Sort::TreeOrder => {
+                let position = position.unwrap_or_default();
+                found.sort_by_key(|task| position.get(&task.id).copied().unwrap_or(usize::MAX));
+            }
+            Sort::Due => found.sort_by(|a, b| {
+                (a.due.is_none(), &a.due, a.id).cmp(&(b.due.is_none(), &b.due, b.id))
+            }),
+            Sort::Updated => {
+                found.sort_by(|a, b| b.updated_at.cmp(&a.updated_at).then(a.id.cmp(&b.id)))
+            }
+            Sort::Created => {
+                found.sort_by(|a, b| b.created_at.cmp(&a.created_at).then(a.id.cmp(&b.id)))
+            }
+            Sort::Title => found.sort_by(|a, b| (&a.title, a.id).cmp(&(&b.title, b.id))),
         }
-        Ok(tasks)
+        Ok(found)
     }
 }
 
 /// Maps every task id to its position in a depth-first walk of the whole
 /// tree (parents before children, siblings by display order). Walks with
 /// an explicit stack because tree depth is unbounded.
-fn tree_order_positions(conn: &Connection) -> Result<std::collections::HashMap<i64, usize>, Error> {
-    let mut children: std::collections::HashMap<Option<i64>, Vec<i64>> =
+fn tree_order_positions(tasks: &[Task]) -> std::collections::HashMap<i64, usize> {
+    let mut children: std::collections::HashMap<Option<i64>, Vec<&Task>> =
         std::collections::HashMap::new();
-    let mut stmt = conn.prepare("SELECT id, parent_id FROM tasks ORDER BY display_order DESC")?;
-    let rows = stmt.query_map([], |row| {
-        Ok((row.get::<_, i64>(0)?, row.get::<_, Option<i64>>(1)?))
-    })?;
-    for row in rows {
-        let (id, parent_id) = row?;
-        children.entry(parent_id).or_default().push(id);
+    for task in tasks {
+        children.entry(task.parent_id).or_default().push(task);
+    }
+    // Descending display order, so popping off the stack yields siblings in
+    // ascending order.
+    for group in children.values_mut() {
+        group.sort_by_key(|task| std::cmp::Reverse(task.display_order));
     }
     let mut position = std::collections::HashMap::new();
-    // Each group was collected in descending display order, so popping
-    // off the stack yields siblings in ascending display order.
     let mut stack = children.remove(&None).unwrap_or_default();
-    while let Some(id) = stack.pop() {
-        position.insert(id, position.len());
-        if let Some(group) = children.remove(&Some(id)) {
+    while let Some(task) = stack.pop() {
+        position.insert(task.id, position.len());
+        if let Some(group) = children.remove(&Some(task.id)) {
             stack.extend(group);
         }
     }
-    Ok(position)
+    position
 }
 
 fn query_statuses(conn: &Connection) -> Result<Vec<Status>, Error> {
@@ -1138,14 +1130,6 @@ fn status_label(conn: &Connection, id: i64) -> Result<String, Error> {
         row.get(0)
     })
     .map_err(|e| status_not_found(e, id))
-}
-
-/// Escapes LIKE wildcards (and the escape character itself) so search text
-/// always matches literally.
-fn escape_like(text: &str) -> String {
-    text.replace('\\', "\\\\")
-        .replace('%', "\\%")
-        .replace('_', "\\_")
 }
 
 /// Turns the no-rows case of a status lookup into StatusNotFound while
@@ -1611,6 +1595,7 @@ fn run_migrations(conn: &Connection, version: i64) -> Result<(), Error> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::Filter;
 
     /// Runs a direct write inside an undo step of `db`, as every write
     /// must be; for test set-ups no public method makes.
@@ -5201,6 +5186,78 @@ mod tests {
             .find(|s| s.kind == StatusKind::Done)
             .unwrap()
             .id
+    }
+
+    // Tests that tasks without a status are found like any other.
+    // Given: a category (no status) and a todo task
+    // When: searching with no text and Filter::All
+    // Then: both come back
+    #[test]
+    fn search_all_includes_tasks_without_status() {
+        let db = Db::open_in_memory("test").unwrap();
+        db.create_task(tail(None), "category", None).unwrap();
+        db.create_task(tail(None), "task", Some(default_status(&db)))
+            .unwrap();
+
+        assert_eq!(search_titles(&db, &Query::default()), ["category", "task"]);
+    }
+
+    // Tests the NoStatus filter.
+    // Given: a category (no status) and a todo task
+    // When: searching with Filter::NoStatus
+    // Then: only the category comes back
+    #[test]
+    fn search_no_status_filter_keeps_only_categories() {
+        let db = Db::open_in_memory("test").unwrap();
+        db.create_task(tail(None), "category", None).unwrap();
+        db.create_task(tail(None), "task", Some(default_status(&db)))
+            .unwrap();
+        let query = Query {
+            filter: Filter::NoStatus,
+            ..Query::default()
+        };
+
+        assert_eq!(search_titles(&db, &query), ["category"]);
+    }
+
+    // Tests the case rule of text matching, the same as SQLite's LIKE:
+    // ASCII letters match regardless of case, other letters only exactly.
+    // Given: tasks titled "Design", "ÄRGER" and "ärger"
+    // When: searching for "design" and for "ärger"
+    // Then: "design" finds "Design", and "ärger" finds only "ärger"
+    #[test]
+    fn search_ignores_case_for_ascii_letters_only() {
+        let db = Db::open_in_memory("test").unwrap();
+        let status = Some(default_status(&db));
+        for title in ["Design", "ÄRGER", "ärger"] {
+            db.create_task(tail(None), title, status).unwrap();
+        }
+
+        assert_eq!(search_titles(&db, &text_query("design")), ["Design"]);
+        assert_eq!(search_titles(&db, &text_query("ärger")), ["ärger"]);
+    }
+
+    // Tests that the Open filter uses effective openness: a category is
+    // open only while a child still needs work.
+    // Given: category "open cat" over a todo task, and category "closed cat"
+    //        over a done task
+    // When: searching with Filter::Open
+    // Then: "open cat" and its todo task come back, "closed cat" does not
+    #[test]
+    fn search_open_filter_judges_categories_by_their_children() {
+        let db = Db::open_in_memory("test").unwrap();
+        let open_cat = db.create_task(tail(None), "open cat", None).unwrap();
+        db.create_task(tail(Some(open_cat.id)), "todo", Some(default_status(&db)))
+            .unwrap();
+        let closed_cat = db.create_task(tail(None), "closed cat", None).unwrap();
+        db.create_task(tail(Some(closed_cat.id)), "done", Some(done_status(&db)))
+            .unwrap();
+        let query = Query {
+            filter: Filter::Open,
+            ..Query::default()
+        };
+
+        assert_eq!(search_titles(&db, &query), ["open cat", "todo"]);
     }
 
     // Tests that search text matches both titles and notes.
