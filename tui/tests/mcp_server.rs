@@ -1,0 +1,156 @@
+use std::io::{BufRead, BufReader, Write};
+use std::process::{Child, ChildStdin, Command, Stdio};
+
+/// A running `stask mcp` on a fresh database, spoken to as an MCP client
+/// would: one JSON-RPC message per line on stdin/stdout.
+struct Server {
+    child: Child,
+    stdin: ChildStdin,
+    stdout: BufReader<std::process::ChildStdout>,
+    _dir: tempfile::TempDir,
+}
+
+impl Server {
+    fn start() -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let mut child = Command::new(env!("CARGO_BIN_EXE_stask"))
+            .arg("mcp")
+            .arg("--db")
+            .arg(dir.path().join("stask.db"))
+            .arg("--config")
+            .arg(dir.path().join("config.toml"))
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let stdin = child.stdin.take().unwrap();
+        let stdout = BufReader::new(child.stdout.take().unwrap());
+        Self {
+            child,
+            stdin,
+            stdout,
+            _dir: dir,
+        }
+    }
+
+    fn send(&mut self, message: serde_json::Value) {
+        writeln!(self.stdin, "{message}").unwrap();
+        self.stdin.flush().unwrap();
+    }
+
+    fn receive(&mut self) -> serde_json::Value {
+        let mut line = String::new();
+        self.stdout.read_line(&mut line).unwrap();
+        serde_json::from_str(&line).unwrap_or_else(|_| panic!("not JSON: {line:?}"))
+    }
+
+    fn initialize(&mut self) -> serde_json::Value {
+        self.send(serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": {
+                "protocolVersion": "2025-11-25",
+                "capabilities": {},
+                "clientInfo": { "name": "test-client", "version": "0" }
+            }
+        }));
+        let response = self.receive();
+        self.send(serde_json::json!({
+            "jsonrpc": "2.0",
+            "method": "notifications/initialized"
+        }));
+        response
+    }
+}
+
+impl Server {
+    /// Sends one request and returns its result (or error) object.
+    fn request(&mut self, id: i64, method: &str, params: serde_json::Value) -> serde_json::Value {
+        self.send(serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "method": method,
+            "params": params
+        }));
+        let response = self.receive();
+        assert_eq!(response["id"], id, "got {response}");
+        response
+    }
+
+    fn call(&mut self, id: i64, tool: &str, arguments: serde_json::Value) -> serde_json::Value {
+        self.request(
+            id,
+            "tools/call",
+            serde_json::json!({ "name": tool, "arguments": arguments }),
+        )["result"]
+            .clone()
+    }
+}
+
+impl Drop for Server {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+// Tests that `stask mcp` speaks MCP over stdio.
+// Given: `stask mcp` started on a fresh database
+// When: a client sends initialize
+// Then: the reply names the server "stask", offers tools, and carries
+//       instructions that explain the data model
+#[test]
+fn mcp_server_answers_initialize() {
+    let mut server = Server::start();
+
+    let response = server.initialize();
+
+    let result = &response["result"];
+    assert_eq!(result["serverInfo"]["name"], "stask", "got {response}");
+    assert!(
+        result["capabilities"]["tools"].is_object(),
+        "got {response}"
+    );
+    let instructions = result["instructions"].as_str().unwrap_or_default();
+    assert!(instructions.contains("status"), "got {instructions:?}");
+}
+
+// Tests that the read-only tools are offered and marked as such.
+// Given: an initialized `stask mcp`
+// When: the client lists the tools
+// Then: list_statuses, list_tasks, get_task and search_tasks are offered,
+//       each with readOnlyHint set
+#[test]
+fn mcp_server_lists_read_only_tools() {
+    let mut server = Server::start();
+    server.initialize();
+
+    let tools = server.request(2, "tools/list", serde_json::json!({}))["result"]["tools"].clone();
+
+    for name in ["list_statuses", "list_tasks", "get_task", "search_tasks"] {
+        let tool = tools
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|tool| tool["name"] == name)
+            .unwrap_or_else(|| panic!("{name} missing from {tools}"));
+        assert_eq!(tool["annotations"]["readOnlyHint"], true, "{name}: {tool}");
+    }
+}
+
+// Tests calling a tool end to end.
+// Given: an initialized `stask mcp` on a fresh database
+// When: the client calls list_statuses
+// Then: the structured result lists the five seeded statuses
+#[test]
+fn mcp_server_runs_a_tool() {
+    let mut server = Server::start();
+    server.initialize();
+
+    let result = server.call(2, "list_statuses", serde_json::json!({}));
+
+    let statuses = result["structuredContent"]["statuses"].as_array().cloned();
+    assert_eq!(statuses.map(|s| s.len()), Some(5), "got {result}");
+}

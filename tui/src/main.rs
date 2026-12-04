@@ -9,6 +9,7 @@ mod input;
 mod key;
 mod keymap;
 mod keyspec;
+mod mcp;
 mod note;
 mod overlay;
 mod query_view;
@@ -65,13 +66,21 @@ fn main() -> Result<(), Box<dyn Error>> {
     };
     // A database this stask cannot open (e.g. one migrated by a newer stask)
     // is reported the same way, so the reason is readable.
-    let db = match Db::open(&db_path, "tui") {
+    let actor = match args.mode {
+        cli::Mode::Tui => "tui",
+        // Replaced by the client's own name once it introduces itself.
+        cli::Mode::Mcp => "mcp",
+    };
+    let db = match Db::open(&db_path, actor) {
         Ok(db) => db,
         Err(err) => {
             eprint_error_chain(&err);
             std::process::exit(1);
         }
     };
+    if args.mode == cli::Mode::Mcp {
+        return mcp::run(db);
+    }
     let mut terminal = ratatui::init();
     let result = run(&mut terminal, &db, config);
     ratatui::restore();
