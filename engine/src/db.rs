@@ -330,7 +330,8 @@ impl Db {
     }
 
     /// Closes the current undo scope. This session's steps undone inside it
-    /// are dropped, so they cannot be redone from outside. Its surviving
+    /// are dropped (with every redo after them), so they cannot be redone
+    /// from outside. Its surviving
     /// steps are merged into one step described by `description` — one per
     /// unbroken run, since another session's step in between must stay
     /// separately undoable.
@@ -338,9 +339,24 @@ impl Db {
         let Some(scope) = self.undo_scope.borrow_mut().take() else {
             return Err(Error::UndoScopeNotActive);
         };
+        let recorded: bool = self.conn.query_row(
+            "SELECT EXISTS (SELECT 1 FROM undo_steps WHERE id > ?1)",
+            [scope.boundary],
+            |row| row.get(0),
+        )?;
+        if !recorded {
+            // Nothing to fold; not writing keeps read-only databases usable.
+            return Ok(());
+        }
         let tx = self.begin_write()?;
+        // Undone steps are always the newest, so the redo tail is cut from
+        // this session's first one: a later step of another session logged
+        // rows that still contain the edit undone here, and redoing it would
+        // bring that edit back.
         tx.execute(
-            "DELETE FROM undo_steps WHERE id > ?1 AND session = ?2 AND state = 'undone'",
+            "DELETE FROM undo_steps WHERE state = 'undone' AND id >= (
+               SELECT MIN(id) FROM undo_steps
+               WHERE id > ?1 AND session = ?2 AND state = 'undone')",
             rusqlite::params![scope.boundary, self.session],
         )?;
         let steps: Vec<(i64, bool)> = {
@@ -4238,6 +4254,66 @@ mod tests {
         assert!(gone);
         assert!(undone.own && redone.own);
         assert!(task_by_id(&mcp, task.id).is_some());
+    }
+
+    // Tests that an edit undone inside a scope cannot come back through a
+    // later redo step of another process. That step's logged rows were
+    // taken after the edit, so replaying it would reapply the edit.
+    // Given: in the TUI's scope, status "Ready" was renamed; then the MCP
+    //        handle made Ready the default (logging every status row) and
+    //        undid that; then the TUI undid its rename and closed the scope
+    // When: the MCP handle calls redo_own
+    // Then: there is nothing to redo, and the label stays "Ready"
+    #[test]
+    fn redo_after_a_scope_cannot_bring_back_an_edit_undone_inside_it() {
+        let (_dir, tui, mcp) = two_handles();
+        let ready = tui
+            .list_statuses()
+            .unwrap()
+            .into_iter()
+            .find(|s| s.label == "Ready")
+            .unwrap()
+            .id;
+        tui.begin_undo_scope().unwrap();
+        tui.update_status_label(ready, "TUI-EDIT").unwrap();
+        mcp.set_default_status(ready).unwrap();
+        mcp.undo_own()
+            .unwrap()
+            .expect("the agent takes its step back");
+        tui.undo().unwrap().expect("the TUI takes its rename back");
+        tui.end_undo_scope("edit statuses").unwrap();
+
+        let redone = mcp.redo_own().unwrap();
+
+        let label = tui
+            .list_statuses()
+            .unwrap()
+            .into_iter()
+            .find(|s| s.id == ready)
+            .unwrap()
+            .label;
+        assert_eq!(redone, None);
+        assert_eq!(label, "Ready");
+    }
+
+    // Tests that opening and closing the status editor without edits does
+    // not write, so it works on a read-only database.
+    // Given: a read-only database file at the latest schema version
+    // When: an undo scope is opened and closed with no edit in between
+    // Then: closing succeeds
+    #[test]
+    fn empty_scope_closes_on_a_read_only_database() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("stask.db");
+        drop(Db::open(&path, "test").unwrap());
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o444)).unwrap();
+        let db = Db::open(&path, "test").unwrap();
+
+        db.begin_undo_scope().unwrap();
+        let result = db.end_undo_scope("edit statuses");
+
+        assert!(result.is_ok(), "got {result:?}");
     }
 
     // Tests a scope that another process writes into: its step must stay
