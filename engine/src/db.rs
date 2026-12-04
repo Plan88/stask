@@ -82,6 +82,31 @@ DROP TABLE statuses;
 ALTER TABLE statuses_v2 RENAME TO statuses;
 ALTER TABLE tasks_v2 RENAME TO tasks;
 CREATE INDEX idx_tasks_parent ON tasks(parent_id, display_order);
+
+-- Shared undo history: one linear list of steps for every process.
+-- `session` identifies the process that made a step (ownership checks);
+-- `actor` only labels it for display. `undone_by` is the session that
+-- undid it. The CHECKs pin every value replay interprets.
+CREATE TABLE undo_steps (
+  id          INTEGER PRIMARY KEY AUTOINCREMENT,
+  actor       TEXT    NOT NULL,
+  session     TEXT    NOT NULL,
+  description TEXT    NOT NULL,
+  state       TEXT    NOT NULL CHECK (state IN ('done', 'undone')),
+  undone_by   TEXT
+);
+-- One row change per entry: the operation and the row as it was before,
+-- as JSON (NULL for an insert). Replay turns them into fixed SQL
+-- templates, so nothing stored here is ever executed as SQL.
+CREATE TABLE undo_log (
+  seq     INTEGER PRIMARY KEY AUTOINCREMENT,
+  step_id INTEGER NOT NULL REFERENCES undo_steps(id) ON DELETE CASCADE,
+  op      TEXT    NOT NULL CHECK (op IN ('insert', 'update', 'delete')),
+  tbl     TEXT    NOT NULL CHECK (tbl IN ('tasks', 'statuses')),
+  rid     INTEGER NOT NULL,
+  row     TEXT
+);
+CREATE INDEX undo_log_step ON undo_log(step_id, seq);
 PRAGMA user_version = 2;
 ";
 
@@ -1547,6 +1572,50 @@ mod tests {
             .query_row("SELECT status_id FROM tasks", [], |row| row.get(0))
             .unwrap();
         assert_eq!(status, None);
+    }
+
+    // Tests that the v2 schema holds the shared undo history tables and that
+    // their CHECK constraints reject values replay does not understand.
+    // Given: a database opened at the latest version
+    // When: sqlite_master is inspected and rows with an unknown step state,
+    //       log op and log table are inserted
+    // Then: undo_steps, undo_log and undo_log_step exist, and each of the
+    //       three inserts fails
+    #[test]
+    fn v2_schema_has_checked_undo_history_tables() {
+        let db = Db::open_in_memory().unwrap();
+        let exists = |name: &str| -> bool {
+            db.conn
+                .query_row(
+                    "SELECT COUNT(*) FROM sqlite_master WHERE name = ?1",
+                    [name],
+                    |row| row.get::<_, i64>(0),
+                )
+                .unwrap()
+                == 1
+        };
+
+        assert!(exists("undo_steps"));
+        assert!(exists("undo_log"));
+        assert!(exists("undo_log_step"));
+        db.conn
+            .execute(
+                "INSERT INTO undo_steps (id, actor, session, description, state)
+                 VALUES (1, 'a', 's', 'd', 'done')",
+                [],
+            )
+            .unwrap();
+        let rejected = |sql: &str| db.conn.execute(sql, []).is_err();
+        assert!(rejected(
+            "INSERT INTO undo_steps (actor, session, description, state)
+             VALUES ('a', 's', 'd', 'gone')"
+        ));
+        assert!(rejected(
+            "INSERT INTO undo_log (step_id, op, tbl, rid) VALUES (1, 'drop', 'tasks', 1)"
+        ));
+        assert!(rejected(
+            "INSERT INTO undo_log (step_id, op, tbl, rid) VALUES (1, 'insert', 'undo_steps', 1)"
+        ));
     }
 
     // Tests that a v1 database whose rows break a foreign key is not
