@@ -63,6 +63,20 @@ pub struct UndoOutcome {
     pub affected_task_ids: Vec<i64>,
 }
 
+/// Everything the UI shows, read in one transaction so that statuses and
+/// tasks always come from the same committed state, even while another
+/// connection is writing. `non_exhaustive` so fields can be added in a
+/// minor release; only the engine builds it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct Snapshot {
+    /// In display order, like [`Db::list_statuses`].
+    pub statuses: Vec<Status>,
+    /// Sibling groups contiguous and in display order, like [`Db::list_all`].
+    pub tasks: Vec<Task>,
+    pub default_status_id: i64,
+}
+
 /// An open undo sub-session (e.g. while a modal editor is showing). It only
 /// scopes the in-memory history bookkeeping; the database never sees it, so
 /// a scope abandoned by a crash cannot affect stored data.
@@ -404,26 +418,27 @@ impl Db {
         })
     }
 
+    /// Reads statuses, tasks and the default status as one consistent
+    /// snapshot.
+    pub fn load_all(&self) -> Result<Snapshot, Error> {
+        // A deferred transaction pins one read snapshot (WAL) for all three
+        // queries; it writes nothing, so dropping it just ends the read.
+        let tx = self.conn.unchecked_transaction()?;
+        Ok(Snapshot {
+            statuses: query_statuses(&tx)?,
+            tasks: query_all_tasks(&tx)?,
+            default_status_id: query_default_status_id(&tx)?,
+        })
+    }
+
     pub fn list_statuses(&self) -> Result<Vec<Status>, Error> {
-        let mut stmt = self.conn.prepare(
-            "SELECT id, label, kind, color, key, display_order, is_default
-             FROM statuses ORDER BY display_order",
-        )?;
-        let statuses = stmt
-            .query_map([], status_from_row)?
-            .collect::<Result<Vec<_>, _>>()?;
-        Ok(statuses)
+        query_statuses(&self.conn)
     }
 
     /// Returns the id of the status applied to newly created tasks. The app
     /// keeps exactly one row flagged as default at all times.
     pub fn default_status_id(&self) -> Result<i64, Error> {
-        let id =
-            self.conn
-                .query_row("SELECT id FROM statuses WHERE is_default = 1", [], |row| {
-                    row.get(0)
-                })?;
-        Ok(id)
+        query_default_status_id(&self.conn)
     }
 
     /// Creates a status appended at the end of the display order. New
@@ -828,14 +843,7 @@ impl Db {
     /// Returns every task. Sibling groups are kept contiguous and in display
     /// order so callers can build tree views without further sorting.
     pub fn list_all(&self) -> Result<Vec<Task>, Error> {
-        let mut stmt = self.conn.prepare(
-            "SELECT id, parent_id, display_order, title, status_id, due, note, created_at, updated_at
-             FROM tasks ORDER BY parent_id, display_order",
-        )?;
-        let tasks = stmt
-            .query_map([], task_from_row)?
-            .collect::<Result<Vec<_>, _>>()?;
-        Ok(tasks)
+        query_all_tasks(&self.conn)
     }
 
     /// Runs one search/filter/sort request and returns the matching tasks as
@@ -922,6 +930,36 @@ impl Db {
         }
         Ok(position)
     }
+}
+
+fn query_statuses(conn: &Connection) -> Result<Vec<Status>, Error> {
+    let mut stmt = conn.prepare(
+        "SELECT id, label, kind, color, key, display_order, is_default
+         FROM statuses ORDER BY display_order",
+    )?;
+    let statuses = stmt
+        .query_map([], status_from_row)?
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(statuses)
+}
+
+fn query_default_status_id(conn: &Connection) -> Result<i64, Error> {
+    Ok(
+        conn.query_row("SELECT id FROM statuses WHERE is_default = 1", [], |row| {
+            row.get(0)
+        })?,
+    )
+}
+
+fn query_all_tasks(conn: &Connection) -> Result<Vec<Task>, Error> {
+    let mut stmt = conn.prepare(
+        "SELECT id, parent_id, display_order, title, status_id, due, note, created_at, updated_at
+         FROM tasks ORDER BY parent_id, display_order",
+    )?;
+    let tasks = stmt
+        .query_map([], task_from_row)?
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(tasks)
 }
 
 /// The task's title, for building action descriptions.
@@ -1471,6 +1509,29 @@ mod tests {
 
         assert_eq!(after_own_write, initial);
         assert_ne!(after_other_write, after_own_write);
+    }
+
+    // Tests that load_all returns the same data as the individual queries.
+    // Given: an in-memory database with the seeded statuses, a non-default
+    //        default status, and a parent task with one child
+    // When: load_all is called
+    // Then: its statuses, tasks and default status id equal what
+    //       list_statuses, list_all and default_status_id return
+    #[test]
+    fn load_all_matches_the_individual_queries() {
+        let db = Db::open_in_memory().unwrap();
+        db.set_default_status(non_default_status(&db)).unwrap();
+        let parent = db
+            .create_task(None, "parent", None, default_status(&db))
+            .unwrap();
+        db.create_task(Some(parent.id), "child", None, default_status(&db))
+            .unwrap();
+
+        let snapshot = db.load_all().unwrap();
+
+        assert_eq!(snapshot.statuses, db.list_statuses().unwrap());
+        assert_eq!(snapshot.tasks, db.list_all().unwrap());
+        assert_eq!(snapshot.default_status_id, db.default_status_id().unwrap());
     }
 
     // Tests that a write blocked by another connection's lock reports busy.
