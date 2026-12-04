@@ -1212,8 +1212,14 @@ fn undo_triggers_sql(table: &str, key: &str, columns: &[&str]) -> String {
 /// Switches the database to WAL so that readers (the TUI, an MCP server)
 /// never block on a writer. The mode is stored in the file, so it only has
 /// to succeed once: if another process holds the lock right now, opening
-/// carries on instead of failing. In-memory databases stay in "memory" mode.
+/// carries on instead of failing. In-memory databases stay in "memory" mode,
+/// and read-only files keep whatever mode they have.
 fn enable_wal(conn: &Connection) -> Result<(), Error> {
+    // Switching writes the file header. A read-only file keeps its current
+    // mode, which is still fine for browsing.
+    if conn.is_readonly(rusqlite::MAIN_DB)? {
+        return Ok(());
+    }
     match conn.query_row("PRAGMA journal_mode = WAL", [], |row| {
         row.get::<_, String>(0)
     }) {
@@ -1532,6 +1538,63 @@ mod tests {
         assert_eq!(snapshot.statuses, db.list_statuses().unwrap());
         assert_eq!(snapshot.tasks, db.list_all().unwrap());
         assert_eq!(snapshot.default_status_id, db.default_status_id().unwrap());
+    }
+
+    // Tests that a read-only database file that is not in WAL mode still
+    // opens. Switching to WAL has to write the file header, which a
+    // read-only file refuses; stask 1.x opened such files for browsing.
+    // Given: a v1 database in rollback-journal mode, made read-only
+    // When: Db::open is called on it and its tasks are listed
+    // Then: both succeed and the file stays in "delete" journal mode
+    #[test]
+    fn open_read_only_rollback_journal_database_succeeds() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("stask.db");
+        Connection::open(&path)
+            .unwrap()
+            .execute_batch(MIGRATION_V1)
+            .unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o444)).unwrap();
+
+        let result = Db::open(&path).and_then(|db| db.list_all());
+
+        let conn = Connection::open(&path).unwrap();
+        let mode: String = conn
+            .query_row("PRAGMA journal_mode", [], |row| row.get(0))
+            .unwrap();
+        assert!(result.is_ok(), "read-only open failed: {result:?}");
+        assert_eq!(mode, "delete");
+    }
+
+    // Tests that failing to switch to WAL because of a lock does not fail
+    // the open: the mode is stored in the file, so a later open retries.
+    // Given: a v1 database in rollback-journal mode, another connection
+    //        holding a write transaction on it, and a connection with a
+    //        zero busy timeout
+    // When: enable_wal runs on that connection
+    // Then: it returns Ok and the file stays in "delete" mode
+    #[test]
+    fn enable_wal_tolerates_a_locked_database() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("stask.db");
+        Connection::open(&path)
+            .unwrap()
+            .execute_batch(MIGRATION_V1)
+            .unwrap();
+        let other = Connection::open(&path).unwrap();
+        other.execute_batch("BEGIN IMMEDIATE").unwrap();
+        let conn = Connection::open(&path).unwrap();
+        conn.busy_timeout(std::time::Duration::ZERO).unwrap();
+
+        let result = enable_wal(&conn);
+
+        other.execute_batch("COMMIT").unwrap();
+        let mode: String = conn
+            .query_row("PRAGMA journal_mode", [], |row| row.get(0))
+            .unwrap();
+        assert!(result.is_ok(), "busy must be tolerated: {result:?}");
+        assert_eq!(mode, "delete");
     }
 
     // Tests that a write blocked by another connection's lock reports busy.
