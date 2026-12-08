@@ -234,7 +234,10 @@ footer = true
 # Where the task database file lives. A leading ~ is expanded.
 # db_path = "~/Dropbox/stask/tasks.db"
 
-         status_select, due_select, status_manage, filter_select, sort_select)"
+# Key overrides. One table per context (tree, query, help, input,
+# status_select, due_select, status_manage, filter_select, sort_select);
+# keys are command ids as shown in the ? help, values are a key sequence
+# or a list of key sequences, replacing that command's default keys.
 # Plain characters concatenate ("gg"); special keys are written <tab>
 # <enter> <esc> <backspace> <left> <right> <up> <down> <alt-x> <ctrl-x>;
 # a literal < is <lt>.
