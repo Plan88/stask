@@ -15,6 +15,7 @@ use crate::command;
 use crate::key::KeySeq;
 use crate::keymap::Keymap;
 use crate::keyspec;
+use crate::render::TaskIdDisplay;
 
 /// Written on first start so the file documents itself.
 pub const DEFAULT_CONFIG: &str = r#"# stask configuration.
@@ -26,6 +27,12 @@ footer = true
 # "sunday". Default: "monday".
 #
 # week_start = "sunday"
+
+# Which rows show the task id (#42) at their left edge, so you can name a
+# task to an AI agent: "always", "selected" (only the row under the
+# cursor) or "never". Default: "always".
+#
+# show_task_ids = "selected"
 
 # Where the task database file lives. A leading ~ is expanded to your home
 # directory; environment variables are not expanded. The --db flag overrides
@@ -121,6 +128,8 @@ pub struct Config {
     pub keymap: Keymap,
     /// Which weekday the due-date calendar's rows start on.
     pub week_start: WeekStart,
+    /// Which rows show the task id gutter.
+    pub show_task_ids: TaskIdDisplay,
 }
 
 #[derive(Deserialize)]
@@ -132,6 +141,8 @@ struct ConfigFile {
     db_path: Option<String>,
     #[serde(default)]
     week_start: WeekStart,
+    #[serde(default)]
+    show_task_ids: TaskIdDisplay,
     #[serde(default)]
     keymap: BTreeMap<String, BTreeMap<String, KeySpecs>>,
 }
@@ -206,6 +217,7 @@ pub fn parse(text: &str) -> Result<Config, Error> {
     Ok(Config {
         footer: file.footer,
         week_start: file.week_start,
+        show_task_ids: file.show_task_ids,
         db_path: file.db_path,
         keymap,
     })
@@ -343,13 +355,14 @@ mod tests {
     // Tests that the shipped default config is valid and changes nothing.
     // Given: the commented default config text
     // When: it is parsed
-    // Then: the footer is on and the keymap matches the built-in default
-    //       (spot-checked on a binding)
+    // Then: the footer is on, every task id is shown, and the keymap
+    //       matches the built-in default (spot-checked on a binding)
     #[test]
     fn default_config_parses_to_defaults() {
         let config = parse(DEFAULT_CONFIG).expect("default config must parse");
 
         assert!(config.footer);
+        assert_eq!(config.show_task_ids, TaskIdDisplay::Always);
         assert_eq!(
             config
                 .keymap
@@ -372,6 +385,29 @@ mod tests {
         assert_eq!(parse("").unwrap().week_start, WeekStart::Monday);
         assert!(matches!(
             parse("week_start = \"tuesday\"\n").unwrap_err(),
+            Error::Parse(_)
+        ));
+    }
+
+    // Tests the task id display setting.
+    // Given: configs with show_task_ids omitted, "always", "selected",
+    //        "never", and "sometimes"
+    // When: they are parsed
+    // Then: omitted means Always, the three names map to their modes, and
+    //       the unknown name is rejected
+    #[test]
+    fn show_task_ids_is_always_unless_set() {
+        let show = |text: &str| parse(text).unwrap().show_task_ids;
+
+        assert_eq!(show(""), TaskIdDisplay::Always);
+        assert_eq!(show("show_task_ids = \"always\"\n"), TaskIdDisplay::Always);
+        assert_eq!(
+            show("show_task_ids = \"selected\"\n"),
+            TaskIdDisplay::Selected
+        );
+        assert_eq!(show("show_task_ids = \"never\"\n"), TaskIdDisplay::Never);
+        assert!(matches!(
+            parse("show_task_ids = \"sometimes\"\n").unwrap_err(),
             Error::Parse(_)
         ));
     }

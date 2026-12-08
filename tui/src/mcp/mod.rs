@@ -28,7 +28,8 @@ has no children yet, or while one of its direct children is open; a child \
 with a status is judged by that status alone. A person may be using the \
 same tasks in the stask TUI at the same time. Every change you make is \
 recorded under your name, and the person can undo it; you can undo only \
-your own latest change.";
+your own latest change. The person may refer to a task as `#42`, meaning \
+the task with id 42; the TUI can show each task's id that way.";
 
 /// The server state shared by every tool call. Tools run one at a time on
 /// a single-threaded runtime, so the lock is never contended; it exists

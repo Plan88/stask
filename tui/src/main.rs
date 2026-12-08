@@ -254,6 +254,8 @@ struct App {
     /// Whether the key-hint footer line is shown. Seeded from the config,
     /// toggled at runtime; view state only, never persisted.
     show_footer: bool,
+    /// Which tree and query rows show the task id gutter (from config).
+    show_task_ids: render::TaskIdDisplay,
     should_quit: bool,
     /// Rows the task tree showed on the last draw; sizes half-page jumps.
     /// 0 until the first draw, which the jump step treats as one row.
@@ -283,6 +285,7 @@ impl App {
             keymap: keymap::Keymap::default(),
             dispatcher: keymap::Dispatcher::default(),
             show_footer: true,
+            show_task_ids: render::TaskIdDisplay::default(),
             should_quit: false,
             list_height: 0,
             popup_height: 0,
@@ -1580,6 +1583,7 @@ fn run(
     app.keymap = config.keymap;
     app.show_footer = config.footer;
     app.week_start = config.week_start;
+    app.show_task_ids = config.show_task_ids;
     // Shadowed bindings are legal but surprising (the longer sequence can
     // never fire), so say so once at startup.
     let warnings = app.keymap.shadow_warnings();
@@ -1742,16 +1746,25 @@ fn draw(frame: &mut ratatui::Frame, app: &mut App) {
         );
     }
 
-    let list = List::new(app.rows.iter().map(|row| {
+    let id_width = render::id_width(&app.tasks);
+    let list = List::new(app.rows.iter().enumerate().map(|(i, row)| {
         let task = &app.tasks[row.task_index];
         let is_expanded = app.expanded.contains(&task.id);
-        render::task_line(
+        let mut line = render::task_line(
             tree::row_prefix(row.depth, row.has_children, is_expanded),
             task,
             &app.statuses,
             &app.rollup,
             &today,
-        )
+        );
+        render::prepend_id_gutter(
+            std::slice::from_mut(&mut line),
+            app.show_task_ids,
+            task.id,
+            i == app.selected,
+            id_width,
+        );
+        line
     }))
     .highlight_style(Style::default().add_modifier(Modifier::REVERSED));
     let mut list_state = ListState::default();
@@ -2008,15 +2021,24 @@ fn draw_popup_content(frame: &mut ratatui::Frame, app: &App, today: &str, area: 
             if state.results.is_empty() {
                 frame.render_widget(Paragraph::new("no matches").style(dim), area);
             } else {
-                let items = state.results.iter().map(|task| {
-                    ratatui::text::Text::from(query_view::result_item(
+                let id_width = render::id_width(&app.tasks);
+                let items = state.results.iter().enumerate().map(|(i, task)| {
+                    let mut lines = query_view::result_item(
                         task,
                         &app.statuses,
                         &app.tasks,
                         &app.rollup,
                         state.editor.text(),
                         today,
-                    ))
+                    );
+                    render::prepend_id_gutter(
+                        &mut lines,
+                        app.show_task_ids,
+                        task.id,
+                        i == state.selected,
+                        id_width,
+                    );
+                    ratatui::text::Text::from(lines)
                 });
                 let list = List::new(items)
                     .highlight_style(Style::default().add_modifier(Modifier::REVERSED));
@@ -5389,6 +5411,172 @@ mod tests {
         assert!(!rows[19].trim().is_empty(), "the footer must stay visible");
     }
 
+    /// The rendered rows of the tasks `ids`, in the order given.
+    fn task_rows(rows: &[String], ids: &[i64]) -> Vec<String> {
+        ids.iter()
+            .map(|id| {
+                let title = format!("task {id}");
+                rows.iter()
+                    .find(|row| row.contains(&title))
+                    .unwrap_or_else(|| panic!("no row for {title}"))
+                    .clone()
+            })
+            .collect()
+    }
+
+    /// The screen column where `text` starts in `row`. Counts characters,
+    /// not bytes, because tree markers and popup borders are multibyte.
+    fn column(row: &str, text: &str) -> Option<usize> {
+        row.find(text).map(|at| row[..at].chars().count())
+    }
+
+    /// The column just past `text` in `row`, e.g. where a "#id" ends.
+    fn column_after(row: &str, text: &str) -> Option<usize> {
+        column(row, text).map(|start| start + text.chars().count())
+    }
+
+    // Tests the id gutter on every tree row.
+    // Given: root tasks 7, 12 and 9 (one- and two-digit ids) with
+    //        show_task_ids = always, on a 60x20 terminal
+    // When: a frame is rendered
+    // Then: every row carries its own "#id", and the ids end in the same
+    //       column, so the shorter ones are right-aligned
+    #[test]
+    fn tree_shows_every_id_right_aligned() {
+        let ids = [7, 12, 9];
+        let mut app = test_app(vec![task(7, None, 0), task(12, None, 1), task(9, None, 2)]);
+        app.show_task_ids = render::TaskIdDisplay::Always;
+
+        let rows = task_rows(&rendered_rows(&mut app, 60, 20), &ids);
+
+        let id_ends: Vec<Option<usize>> = ids
+            .iter()
+            .zip(&rows)
+            .map(|(id, row)| {
+                let id = format!("#{id}");
+                row.find(&id).map(|start| start + id.len())
+            })
+            .collect();
+        assert!(id_ends.iter().all(Option::is_some), "rows were: {rows:?}");
+        assert!(
+            id_ends.iter().all(|end| *end == id_ends[0]),
+            "rows were: {rows:?}"
+        );
+    }
+
+    // Tests the id gutter that follows the cursor in the tree.
+    // Given: root tasks 7, 12 and 9 with the cursor on task 12 and
+    //        show_task_ids = selected, on a 60x20 terminal
+    // When: a frame is rendered
+    // Then: only the selected row carries an id, and every title starts in
+    //       the column past the full-width gutter, a space and the row
+    //       prefix, because unselected rows keep the gutter as blanks
+    #[test]
+    fn tree_shows_the_id_only_on_the_selected_row() {
+        let ids = [7, 12, 9];
+        let mut app = test_app(vec![task(7, None, 0), task(12, None, 1), task(9, None, 2)]);
+        app.show_task_ids = render::TaskIdDisplay::Selected;
+        app.selected = 1;
+
+        let rows = task_rows(&rendered_rows(&mut app, 60, 20), &ids);
+
+        assert!(rows[1].contains("#12"), "row was: {}", rows[1]);
+        assert!(!rows[0].contains('#'), "row was: {}", rows[0]);
+        assert!(!rows[2].contains('#'), "row was: {}", rows[2]);
+        // "#12" sizes the gutter; one space and the root leaf prefix follow.
+        let title_start = "#12".len() + 1 + tree::row_prefix(0, false, false).chars().count();
+        for row in &rows {
+            assert_eq!(
+                column(row, "task"),
+                Some(title_start),
+                "rows were: {rows:?}"
+            );
+        }
+    }
+
+    // Tests that the id gutter can be turned off.
+    // Given: root tasks 7, 12 and 9 with show_task_ids = never, on a 60x20
+    //        terminal
+    // When: a frame is rendered
+    // Then: no row of the screen carries a "#", and each task row starts
+    //       right at its row prefix, so no blank gutter is left behind
+    #[test]
+    fn tree_shows_no_ids_when_turned_off() {
+        let ids = [7, 12, 9];
+        let mut app = test_app(vec![task(7, None, 0), task(12, None, 1), task(9, None, 2)]);
+        app.show_task_ids = render::TaskIdDisplay::Never;
+
+        let rows = rendered_rows(&mut app, 60, 20);
+
+        assert!(
+            rows.iter().all(|row| !row.contains('#')),
+            "rows were: {rows:?}"
+        );
+        let prefix = tree::row_prefix(0, false, false);
+        for (id, row) in ids.iter().zip(task_rows(&rows, &ids)) {
+            assert!(
+                row.starts_with(&format!("{prefix}task {id}")),
+                "row was: {row}"
+            );
+        }
+    }
+
+    // Tests that the tree gutter is sized by every task, not the visible
+    // rows.
+    // Given: task 7 under task 1 and an unrelated root task 123, zoomed into
+    //        task 1 with show_task_ids = always, on a 60x20 terminal
+    // When: a frame is rendered
+    // Then: only task 7 is listed, yet its gutter is the four columns of
+    //       "#123", so "#7" is right-aligned to "  #7 "
+    #[test]
+    fn tree_sizes_the_id_gutter_by_all_tasks_while_zoomed() {
+        let mut app = test_app(vec![
+            task(1, None, 0),
+            task(7, Some(1), 0),
+            task(123, None, 1),
+        ]);
+        app.show_task_ids = render::TaskIdDisplay::Always;
+        app.zoom_root = Some(1);
+        app.rebuild_rows();
+
+        let rows = rendered_rows(&mut app, 60, 20);
+
+        assert!(
+            !rows.iter().any(|row| row.contains("task 123")),
+            "rows were: {rows:?}"
+        );
+        let row = &task_rows(&rows, &[7])[0];
+        assert!(row.starts_with("  #7 "), "row was: {row}");
+    }
+
+    // Tests the gutter on nested rows.
+    // Given: task 3 expanded with its child task 12, show_task_ids = always,
+    //        on a 60x20 terminal
+    // When: a frame is rendered
+    // Then: "#3" and "#12" end in the same column, since the gutter sits
+    //       ahead of the tree indentation, and the child's title starts two
+    //       columns right of its parent's (one depth level of indentation)
+    #[test]
+    fn tree_aligns_ids_of_nested_rows_ahead_of_the_indentation() {
+        let mut app = test_app(vec![task(3, None, 0), task(12, Some(3), 0)]);
+        app.show_task_ids = render::TaskIdDisplay::Always;
+        app.expanded.insert(3);
+        app.rebuild_rows();
+
+        let rows = task_rows(&rendered_rows(&mut app, 60, 20), &[3, 12]);
+
+        assert!(
+            column_after(&rows[0], "#3").is_some(),
+            "rows were: {rows:?}"
+        );
+        assert_eq!(column_after(&rows[0], "#3"), column_after(&rows[1], "#12"));
+        assert_eq!(
+            column(&rows[1], "task 12"),
+            column(&rows[0], "task 3").map(|start| start + 2),
+            "rows were: {rows:?}"
+        );
+    }
+
     // Tests that the search prompt moves inside the popup, above its results.
     // Given: the query view open with search text being typed, on a 60x20
     //        terminal whose popup spans rows 2..17
@@ -5524,7 +5712,7 @@ mod tests {
 
     // Tests that the popup edge cannot cut a double-width character in half.
     // Given: tasks whose titles place a CJK character across the popup's
-    //        left border, with the help view open
+    //        left border (id gutter off), with the help view open
     // When: a frame is rendered
     // Then: the character left of the border is blanked, so the terminal
     //       cannot draw its right half over the border
@@ -5542,6 +5730,8 @@ mod tests {
             .unwrap();
         }
         let mut app = app_for(&db, db.list_all().unwrap());
+        // The id gutter would shift the titles off the border column.
+        app.show_task_ids = render::TaskIdDisplay::Never;
         press(&mut app, &db, "?");
 
         let rows = rendered_rows(&mut app, 60, 20);
@@ -5594,5 +5784,115 @@ mod tests {
         // rows are 2..8.
         assert!(rows[8].contains("task 19"), "row 8 was: {}", rows[8]);
         assert!(!rows[2].contains("task 0 "), "row 2 was: {}", rows[2]);
+    }
+
+    /// Searches "plan" over eight filler tasks, "plan nine" (task 9),
+    /// "plan ten" (task 10, whose note "the plan notes" matches too) and
+    /// `trailing_fillers` more filler tasks, with the id gutter in
+    /// `display` mode. The database is returned to outlive the app's use.
+    fn plan_search(display: render::TaskIdDisplay, trailing_fillers: usize) -> (Db, App) {
+        let db = Db::open_in_memory("test").unwrap();
+        let status = Some(default_status(&db));
+        for _ in 0..8 {
+            db.create_task(tail(None), "filler", status).unwrap();
+        }
+        db.create_task(tail(None), "plan nine", status).unwrap();
+        let ten = db.create_task(tail(None), "plan ten", status).unwrap();
+        db.set_note(ten.id, "the plan notes").unwrap();
+        for _ in 0..trailing_fillers {
+            db.create_task(tail(None), "filler", status).unwrap();
+        }
+        let mut app = app_for(&db, db.list_all().unwrap());
+        app.show_task_ids = display;
+        press(&mut app, &db, "/plan");
+        (db, app)
+    }
+
+    /// The query popup's rows on a 70x20 screen, cut to its columns: 80%
+    /// of 70x20, centered, spans rows 2..17 and columns 7..62. The tree
+    /// rows to its left may carry ids of their own.
+    fn query_popup_rows(app: &mut App) -> Vec<String> {
+        rendered_rows(app, 70, 20)[2..18]
+            .iter()
+            .map(|row| row.chars().skip(7).collect())
+            .collect()
+    }
+
+    fn popup_row_with<'a>(popup: &'a [String], text: &str) -> &'a str {
+        popup
+            .iter()
+            .find(|row| row.contains(text))
+            .unwrap_or_else(|| panic!("no popup row with {text:?}: {popup:?}"))
+    }
+
+    // Tests the id gutter in the query popup.
+    // Given: eight filler tasks, then "plan nine" (task 9) and "plan ten"
+    //        (task 10, whose note matches) with show_task_ids = always, and
+    //        "plan" searched, on a 70x20 terminal
+    // When: a frame is rendered
+    // Then: inside the popup both results carry their id, ending in the
+    //       same column, and the note snippet stays indented two columns
+    //       past the title, i.e. shifted by the gutter like the title
+    #[test]
+    fn query_shows_every_id_and_indents_the_snippet() {
+        let (_db, mut app) = plan_search(render::TaskIdDisplay::Always, 0);
+
+        let popup = query_popup_rows(&mut app);
+
+        let row_with = |text: &str| popup_row_with(&popup, text);
+        let id_end = |title: &str, id: &str| column_after(row_with(title), id);
+        assert!(id_end("plan nine", "#9").is_some(), "popup was: {popup:?}");
+        assert_eq!(id_end("plan nine", "#9"), id_end("plan ten", "#10"));
+        assert_eq!(
+            column(row_with("the plan notes"), "the plan notes"),
+            column(row_with("plan ten"), "plan ten").map(|start| start + 2)
+        );
+    }
+
+    // Tests that the query gutter is sized by every task, not the results.
+    // Given: the "plan" search over tasks up to id 100, where only tasks 9
+    //        and 10 match, with show_task_ids = always, on a 70x20 terminal
+    // When: a frame is rendered
+    // Then: the gutter is the four columns of "#100", so task 9's row
+    //       reads "  #9 " right after the popup border
+    #[test]
+    fn query_sizes_the_id_gutter_by_all_tasks() {
+        let (_db, mut app) = plan_search(render::TaskIdDisplay::Always, 90);
+        assert!(app.tasks.iter().any(|task| task.id == 100));
+
+        let popup = query_popup_rows(&mut app);
+
+        assert!(
+            !popup.iter().any(|row| row.contains("filler")),
+            "popup was: {popup:?}"
+        );
+        let row = popup_row_with(&popup, "plan nine");
+        assert!(row.contains("│  #9 plan nine"), "row was: {row}");
+    }
+
+    // Tests the query gutter that follows the popup's own cursor.
+    // Given: the "plan" search with its two results, the second one
+    //        selected in the popup while the tree cursor stays on the first
+    //        row, show_task_ids = selected, on a 70x20 terminal
+    // When: a frame is rendered
+    // Then: inside the popup only the second result's row carries a "#";
+    //       the first result's row and the note snippet line carry none
+    #[test]
+    fn query_shows_the_id_only_on_the_selected_result() {
+        let (_db, mut app) = plan_search(render::TaskIdDisplay::Selected, 0);
+        let Mode::Query(state) = &mut app.mode else {
+            panic!("expected the query view to be open");
+        };
+        state.selected = 1;
+        let titles: Vec<String> = state.results.iter().map(|t| t.title.clone()).collect();
+        assert_eq!(app.selected, 0);
+
+        let popup = query_popup_rows(&mut app);
+
+        let id_rows: Vec<&String> = popup.iter().filter(|row| row.contains('#')).collect();
+        assert_eq!(id_rows.len(), 1, "popup was: {popup:?}");
+        assert!(id_rows[0].contains(&titles[1]), "popup was: {popup:?}");
+        assert!(!popup_row_with(&popup, &titles[0]).contains('#'));
+        assert!(!popup_row_with(&popup, "the plan notes").contains('#'));
     }
 }

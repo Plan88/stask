@@ -104,7 +104,7 @@ impl Drop for Server {
 // Given: `stask mcp` started on a fresh database
 // When: a client sends initialize
 // Then: the reply names the server "stask", offers tools, and carries
-//       instructions that explain the data model
+//       instructions that explain the data model and the `#42` id notation
 #[test]
 fn mcp_server_answers_initialize() {
     let mut server = Server::start();
@@ -124,6 +124,8 @@ fn mcp_server_answers_initialize() {
         instructions.contains("no children yet"),
         "got {instructions:?}"
     );
+    // The TUI can show ids as `#42`; agents cannot map that to an id otherwise.
+    assert!(instructions.contains("#42"), "got {instructions:?}");
 }
 
 // Tests that the read-only tools are offered and marked as such.
