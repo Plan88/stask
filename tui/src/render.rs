@@ -6,6 +6,17 @@ use unicode_width::UnicodeWidthStr;
 use crate::color::parse_color;
 use crate::status_manage::Column;
 
+/// Which tree and query rows show the task id gutter (`show_task_ids` in
+/// the config).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum TaskIdDisplay {
+    #[default]
+    Always,
+    Selected,
+    Never,
+}
+
 /// Builds one tree row: tree prefix, title, the status as ` [label]` in the
 /// status color, then the due date if one is set. A status id missing from
 /// the list renders as the raw id in dark gray, keeping it visible instead
@@ -49,6 +60,48 @@ pub fn task_line<'a>(
         spans.push(Span::styled(format!(" {due}"), style));
     }
     Line::from(spans)
+}
+
+/// Columns the id gutter's `#<id>` takes, sized by the largest id among
+/// all tasks rather than the visible rows, so the column stays put across
+/// zooms and searches. Zero when there are no tasks.
+pub fn id_width(tasks: &[Task]) -> usize {
+    tasks
+        .iter()
+        .map(|task| task.id)
+        .max()
+        .map_or(0, |id| format!("#{id}").len())
+}
+
+/// Puts the id gutter in front of a row's lines: `#<id>` right-aligned to
+/// `width` and dimmed on the first line, blanks of the same width on the
+/// rest so wrapped content stays aligned. `Selected` keeps the gutter on
+/// every row but fills it only on the selected one, so titles do not shift
+/// as the cursor moves.
+pub fn prepend_id_gutter(
+    lines: &mut [Line<'_>],
+    display: TaskIdDisplay,
+    id: i64,
+    is_selected: bool,
+    width: usize,
+) {
+    let shows_id = match display {
+        TaskIdDisplay::Always => true,
+        TaskIdDisplay::Selected => is_selected,
+        TaskIdDisplay::Never => return,
+    };
+    let blank = " ".repeat(width + 1);
+    for (i, line) in lines.iter_mut().enumerate() {
+        let gutter = if i == 0 && shows_id {
+            Span::styled(
+                format!("{:>width$} ", format!("#{id}")),
+                Style::default().add_modifier(Modifier::DIM),
+            )
+        } else {
+            Span::raw(blank.clone())
+        };
+        line.spans.insert(0, gutter);
+    }
 }
 
 /// Builds the status-select candidate line straight from the status list,
@@ -646,5 +699,87 @@ mod tests {
         assert!(key_cell.content.starts_with(statuses[1].key));
         assert!(key_cell.style.add_modifier.contains(Modifier::REVERSED));
         assert!(!row.spans[0].style.add_modifier.contains(Modifier::REVERSED));
+    }
+
+    // Tests the id gutter width.
+    // Given: task sets whose largest id is 9 and 10, and no tasks at all
+    // When: the gutter width is computed
+    // Then: it is the digit count plus one for the "#" (2 and 3), and 0
+    //       for no tasks
+    #[test]
+    fn id_width_counts_the_largest_id_and_the_hash() {
+        let one_digit = [child(3, None, None), child(9, None, None)];
+        let two_digits = [child(10, None, None), child(4, None, None)];
+
+        assert_eq!(id_width(&one_digit), 2);
+        assert_eq!(id_width(&two_digits), 3);
+        assert_eq!(id_width(&[]), 0);
+    }
+
+    fn contents(line: &Line) -> Vec<String> {
+        line.spans.iter().map(|s| s.content.to_string()).collect()
+    }
+
+    // Tests the gutter on every row.
+    // Given: a one-line row for task 7
+    // When: the Always gutter is prepended at widths 2 and 4
+    // Then: the row starts with a dim "#7 ", right-aligned to "  #7 " at
+    //       width 4, ahead of the untouched row content
+    #[test]
+    fn id_gutter_always_shows_the_id_right_aligned_and_dim() {
+        for (width, gutter) in [(2, "#7 "), (4, "  #7 ")] {
+            let mut lines = [Line::from("title")];
+
+            prepend_id_gutter(&mut lines, TaskIdDisplay::Always, 7, false, width);
+
+            assert_eq!(contents(&lines[0]), [gutter, "title"]);
+            assert!(lines[0].spans[0].style.add_modifier.contains(Modifier::DIM));
+        }
+    }
+
+    // Tests the gutter that follows the cursor.
+    // Given: one-line rows for task 7 at width 3
+    // When: the Selected gutter is prepended to a selected and an
+    //       unselected row
+    // Then: the selected row shows " #7 "; the other gets blanks of the
+    //       same width, so both titles start in the same column
+    #[test]
+    fn id_gutter_selected_shows_the_id_only_on_the_selected_row() {
+        let mut selected = [Line::from("title")];
+        let mut other = [Line::from("title")];
+
+        prepend_id_gutter(&mut selected, TaskIdDisplay::Selected, 7, true, 3);
+        prepend_id_gutter(&mut other, TaskIdDisplay::Selected, 7, false, 3);
+
+        assert_eq!(contents(&selected[0]), [" #7 ", "title"]);
+        assert_eq!(contents(&other[0]), ["    ", "title"]);
+    }
+
+    // Tests the hidden gutter.
+    // Given: a selected one-line row for task 7
+    // When: the Never gutter is prepended
+    // Then: the row is unchanged
+    #[test]
+    fn id_gutter_never_leaves_the_row_unchanged() {
+        let mut lines = [Line::from("title")];
+
+        prepend_id_gutter(&mut lines, TaskIdDisplay::Never, 7, true, 2);
+
+        assert_eq!(lines, [Line::from("title")]);
+    }
+
+    // Tests the gutter on a two-line row.
+    // Given: a row of two lines (a query result with a note snippet)
+    // When: the Always gutter is prepended at width 2
+    // Then: the first line gets "#7 " and the second line blanks of the
+    //       same width, so the snippet stays under the title
+    #[test]
+    fn id_gutter_indents_continuation_lines() {
+        let mut lines = [Line::from("title"), Line::from("snippet")];
+
+        prepend_id_gutter(&mut lines, TaskIdDisplay::Always, 7, false, 2);
+
+        assert_eq!(contents(&lines[0]), ["#7 ", "title"]);
+        assert_eq!(contents(&lines[1]), ["   ", "snippet"]);
     }
 }

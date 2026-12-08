@@ -175,6 +175,10 @@ one step, `rename_task`, `set_status` / `clear_status`, `set_due` /
 - **Agents undo only their own steps** — the agent's `undo` fails when the
   newest step in the shared history is someone else's, and its `redo` cannot
   bring back a step you undid.
+- **Point at a task by its id** — the tree and search results show each
+  task's id at the left edge of its row (`#42`); mention it to point an
+  agent at that exact task. `show_task_ids` in the config limits it to the
+  selected row or hides it.
 - **Which calls need your approval is up to your client.** The read tools are
   marked read-only and `delete_task` destructive, but stask asks for nothing
   itself. In Claude Code, list the tools under `permissions` in
@@ -222,6 +226,10 @@ footer = true
 # The first day of the week in the due-date calendar: "monday" (default)
 # or "sunday".
 # week_start = "sunday"
+
+# Which rows show the task id (#42) at their left edge: "always"
+# (default), "selected" (only the row under the cursor) or "never".
+# show_task_ids = "selected"
 
 # Where the task database file lives. A leading ~ is expanded.
 # db_path = "~/Dropbox/stask/tasks.db"
