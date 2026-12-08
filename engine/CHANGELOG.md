@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [2.2.0](https://github.com/Plan88/stask/compare/stask-engine-v2.1.0...stask-engine-v2.2.0) - 2026-12-08
+
+### Added
+
+- show task ids in the TUI
+
+### Other
+
+- restore the key override comment in the README config example
+
 ## [2.1.0](https://github.com/Plan88/stask/compare/stask-engine-v2.0.0...stask-engine-v2.1.0) - 2026-12-04
 
 ### Added
